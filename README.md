@@ -18,7 +18,7 @@
 Python 3.9 이상, 표준 라이브러리만 쓴다. 설치할 패키지가 없다.
 
 ```bash
-cp .env.example .env            # JEV_API_KEY 입력 (판정 모델을 쓸 때만)
+echo "JEV_API_KEY=키" > .env       # 판정 모델을 쓸 때만. 선택: JEV_MODEL, JEV_BASE_URL, JEVE_DATA_DIR
 
 python3 -m normalizer.run                 # 규칙 단계까지 (판정 모델 없이)
 python3 -m normalizer.run --ping          # Jev 연결과 키 확인
@@ -208,6 +208,7 @@ normalizer/
 ├── paths.py                 데이터·출력 경로
 ├── constants.py             Enum(Field, Stage, Status, Method)과 기준값 (확신도, 묶음 크기, 재시도)
 ├── textnorm.py              표기 → 비교용 키
+├── decision.py              판정 답 해석 (보기 → ID, 0.85 확정 / 재검토 / 사람 확인)
 ├── master.py                마스터 읽기, 색인, 기간·고객사로 프로젝트 후보 찾기
 ├── stages/
 │   ├── preprocess.py        ① 파싱

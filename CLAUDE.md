@@ -33,7 +33,7 @@ python3 -m unittest discover -s tests           # 테스트
 
 ## 알아둘 것
 
-- 데이터는 저장소 옆 `../JevE 공용폴더/팀 공유 데이터/skeleton`을 읽는다 (`.env`의 `JEVE_DATA_DIR`로 변경). 없으면 데이터 테스트는 건너뛰고, `tests/test_safety.py` 같은 합성 데이터 테스트만 돈다
+- 데이터는 저장소 옆 `../JevE 공용폴더/팀 공유 데이터/skeleton`을 읽는다 (`.env`의 `JEVE_DATA_DIR`로 변경). 없으면 데이터 테스트는 건너뛰고, 합성 데이터 테스트(`test_score`, `test_run`, `test_config`, `test_jev` 등)만 돈다
 - 데이터 테스트는 행 번호를 박지 않고 데이터에서 시험할 줄을 골라 쓴다 (데이터가 바뀌어도 고칠 필요 없음)
 - `--judge`는 판정 기록(`cache/judgments.jsonl`)에 없는 질문만 API로 보낸다. `JEV_MODEL`을 바꾸면 기록 키가 달라져 전부 다시 묻는다 (비용)
 - 원천은 한 행이 한 프로젝트다. 병합 행이 들어오면 전처리가 에러로 멈춘다
