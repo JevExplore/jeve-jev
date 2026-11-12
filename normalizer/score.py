@@ -190,8 +190,10 @@ def score_dirs(output_dir: Path, gold_dir: Path = GOLD_DIR) -> Score:
     gold_names = {p.name for p in gold_paths}
     for out_path in sorted(output_dir.glob("*.json")):
         if out_path.name not in gold_names:          # 정답에 없는 사람
-            for row_id, outs in _by_row(_load(out_path).get("project") or []).items():
+            out = _load(out_path)
+            for row_id, outs in _by_row(out.get("project") or []).items():
                 score.add_surplus(row_id, len(outs))
+            score.add_held_tech([], out.get("held_tech") or [])
     return score
 
 

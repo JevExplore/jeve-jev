@@ -33,9 +33,10 @@ def check_ids(outputs: List[dict]) -> None:
         pid = person.get("person_id")
         if not isinstance(pid, str) or not SAFE_ID.fullmatch(pid):
             raise SystemExit("person_id를 파일 이름으로 쓸 수 없습니다: {!r}".format(pid))
-        if pid in seen:
-            raise SystemExit("person_id가 겹칩니다 (한 사람의 결과가 다른 사람 것을 덮어씀): {}".format(pid))
-        seen.add(pid)
+        # 맥·윈도는 파일 이름의 대소문자를 구분하지 않아 V0001과 v0001이 같은 파일이 된다
+        if pid.casefold() in seen:
+            raise SystemExit("person_id가 겹칩니다 (대소문자 무시, 한 사람의 결과가 다른 사람 것을 덮어씀): {}".format(pid))
+        seen.add(pid.casefold())
 
 
 def remove_stale(directory: Path, keep: Iterable[str]) -> int:

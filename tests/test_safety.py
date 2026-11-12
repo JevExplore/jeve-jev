@@ -66,6 +66,15 @@ class ScoreDenominatorTest(unittest.TestCase):
         self.assertEqual(score.surplus, 3)
         self.assertLess(score.clean, score.lines + score.surplus)    # 만점이 아니다
 
+    def test_extra_person_held_tech_lowers_precision(self):
+        _dump(self.gold, "V0001", _person("V0001", [_row("V0001-001")]))
+        _dump(self.out, "V0001", _person("V0001", [_row("V0001-001")]))
+        extra = _person("V0999", [])
+        extra["held_tech"] = [{"tech_id": "S0001", "proficiency": "하", "project_count": 0, "declared": True}]
+        _dump(self.out, "V0999", extra)
+        c = score_dirs(self.out, self.gold).s["held_tech"]
+        self.assertEqual((c["tp"], c["out"]), (0, 1))                # 정밀도 0/1
+
     def test_identical_dirs_have_no_surplus(self):
         _dump(self.gold, "V0001", _person("V0001", [_row("V0001-001"), _row("V0001-002")]))
         score = score_dirs(self.gold, self.gold)
@@ -93,6 +102,8 @@ class OutputFileTest(unittest.TestCase):
     def test_duplicate_ids_are_rejected(self):
         with self.assertRaises(SystemExit):
             check_ids([{"person_id": "V0001"}, {"person_id": "V0002"}, {"person_id": "V0001"}])
+        with self.assertRaises(SystemExit):                          # 대소문자만 달라도 같은 파일
+            check_ids([{"person_id": "V0001"}, {"person_id": "v0001"}])
 
 
 class EnvTest(unittest.TestCase):
@@ -107,6 +118,15 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(env["JEV_MODEL"], "jev-1.14")
         self.assertNotIn("JEVE_DATA_DIR", env)                     # 빈 값은 기본값으로
         self.assertEqual(env["JEV_BASE_URL"], "https://api.typesafe.ai")
+
+    def test_hash_inside_quotes_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text('JEVE_DATA_DIR="/data/team #1"  # 설명\nJEV_MODEL=\'jev-1.14\'\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                env = load_env(path)
+        self.assertEqual(env["JEVE_DATA_DIR"], "/data/team #1")
+        self.assertEqual(env["JEV_MODEL"], "jev-1.14")
 
 
 class JevUrlTest(unittest.TestCase):
@@ -130,13 +150,12 @@ class ResolvePathTest(unittest.TestCase):
             nfd = Path(tmp) / unicodedata.normalize("NFD", "데이터") / "skeleton"
             nfd.mkdir(parents=True)
             want = unicodedata.normalize("NFC", "데이터")
-            self.assertEqual(_resolve(Path(tmp) / want / "skeleton"), nfd)       # 절대경로
+            # 맥(APFS)은 NFC로 적어도 같은 폴더라 그대로 돌려준다. 글자 대신 같은 폴더인지 본다
+            self.assertTrue(os.path.samefile(_resolve(Path(tmp) / want / "skeleton"), nfd))   # 절대경로
             cwd = os.getcwd()
             os.chdir(tmp)
             try:
-                found = _resolve(Path(want) / "skeleton")                       # 상대경로
-                self.assertTrue(found.exists())
-                self.assertEqual(found.resolve(), nfd.resolve())
+                self.assertTrue(os.path.samefile(_resolve(Path(want) / "skeleton"), nfd))     # 상대경로
             finally:
                 os.chdir(cwd)
 
