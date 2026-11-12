@@ -1,0 +1,83 @@
+"""정규화 실행.
+
+python3 -m normalizer.run            규칙 단계까지
+python3 -m normalizer.run --judge    규칙으로 못 푼 것을 판정 모델(Jev)에 묻는다
+python3 -m normalizer.run --ping     판정 모델 연결과 키 확인
+
+입력 skeleton/raw, skeleton/master
+출력 output/{id}.json (정규화 결과), output/trace/{id}.json (판정 근거),
+     output/review/surfaces.json, rows.json (사람 확인 목록. 표기는 나온 횟수 순)
+"""
+import argparse
+import json
+from collections import Counter
+
+from .master import Master
+from .models.jev import JevJudge, JudgeError, ping
+from .paths import MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
+from .pipeline import normalize_all
+from .review import build_review
+
+
+def _write(path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+
+
+def _run(use_judge: bool) -> None:
+    judge = JevJudge.from_env() if use_judge else None
+    master = Master(MASTER_DIR)
+    raws = []
+    for path in sorted(RAW_DIR.glob("*.json")):
+        with path.open(encoding="utf-8") as f:
+            raws.append(json.load(f))
+    if not raws:
+        raise SystemExit("원문이 없습니다: {}".format(RAW_DIR))
+
+    outputs, traces, summary = normalize_all(raws, master, judge)
+    stages = Counter()
+    for person, trace in zip(outputs, traces):
+        _write(OUTPUT_DIR / "{}.json".format(person["person_id"]), person)
+        _write(TRACE_DIR / "{}.json".format(person["person_id"]), trace)
+        stages.update((t["field"], t["stage"]) for t in trace)
+
+    surfaces, review_rows = build_review(outputs, traces, master)
+    _write(OUTPUT_DIR / "review" / "surfaces.json", surfaces)
+    _write(OUTPUT_DIR / "review" / "rows.json", review_rows)
+
+    rows = [r for p in outputs for r in p["project"]]
+    print("{}명, {}줄 (원천 {}행)".format(len(outputs), len(rows), sum(len(r["project"]) for r in raws)))
+    print("{:<8} {:>6} {:>6} {:>8} {:>6}".format("칸", "규칙", "모델", "사람확인", "미판정"))
+    for field in ("domain", "client", "role", "tech", "project"):
+        print("{:<8} {:>6} {:>6} {:>8} {:>6}".format(
+            field, stages[(field, "rule")], stages[(field, "model")], stages[(field, "review")], stages[(field, "pending")]))
+    for key, value in summary.items():
+        print("{}: {}".format(key, value))
+    kinds = Counter(r["kind"] for r in review_rows)
+    print("사람 확인: 표기 {}개 ({}조각), 프로젝트 {}줄, 역할 여럿 {}줄".format(
+        len(surfaces), sum(s["count"] for s in surfaces), kinds["project"], kinds["role_multiple"]))
+    if judge:
+        print("판정 모델: " + judge.summary())
+    print("출력 위치: {}".format(OUTPUT_DIR))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="정규화 파이프라인")
+    parser.add_argument("--judge", action="store_true", help="못 푼 것을 판정 모델에 묻는다")
+    parser.add_argument("--ping", action="store_true", help="판정 모델 연결과 키를 확인한다")
+    args = parser.parse_args()
+    try:
+        if args.ping:
+            answers = ping()
+            print("연결 성공")
+            print(json.dumps(answers, ensure_ascii=False, indent=2))
+        else:
+            _run(args.judge)
+    except JudgeError as error:
+        raise SystemExit("실패: {}".format(error))
+
+
+if __name__ == "__main__":
+    main()

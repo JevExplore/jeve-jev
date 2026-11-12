@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+output/
+.env
+.DS_Store
+cache/
+
+# 로컬 문서 (논의 기록에 멘토링 내용이 있어 저장소에 올리지 않음)
+docs/
