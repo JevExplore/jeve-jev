@@ -65,9 +65,9 @@ def _run(use_judge: bool) -> None:
             raws.append(json.load(f))
     if not raws:
         raise SystemExit("원문이 없습니다: {}".format(RAW_DIR))
+    check_ids(raws)                 # 판정 모델을 부르기 전에 확인한다
 
     outputs, traces, summary = normalize_all(raws, master, judge)
-    check_ids(outputs)
     stages = Counter()
     for person, trace in zip(outputs, traces):
         _write(OUTPUT_DIR / "{}.json".format(person["person_id"]), person)
