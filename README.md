@@ -134,6 +134,8 @@ raw/ + master/
 | `output/review/surfaces.json` | 사람 확인 표기 목록 |
 | `output/review/rows.json` | 사람 확인 줄 목록 |
 
+`output/` 최상위에는 사람 결과만 둔다. 실행할 때 원천에 없는 사람의 `*.json`은 지우므로 다른 JSON을 두지 않는다.
+
 **정규화 결과**: 정답 형식에 확정 전 정보를 더한 것이다. 채점은 추가 칸을 보지 않는다. 아래는 역할 칸에 `PM, PL`을 적은 줄이다.
 
 ```json
