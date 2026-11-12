@@ -2,6 +2,7 @@
 
 못 푼 조각은 '없음'이 아니라 '미정'이다. '없음'은 판정 모델만 결론 낸다.
 """
+import re
 from typing import Optional, Tuple
 
 from .. import textnorm
@@ -41,16 +42,29 @@ def resolve_tech(master: Master, raw: str) -> Resolution:
     return UNRESOLVED
 
 
+def _start_of_last(text: str, n: int) -> int:
+    """공백을 빼고 센 마지막 n글자 중 첫 글자의 위치."""
+    count = 0
+    for i in range(len(text) - 1, -1, -1):
+        if not text[i].isspace():
+            count += 1
+            if count == n:
+                return i
+    return 0
+
+
 def resolve_role(master: Master, raw: str) -> Resolution:
     found = master.role_index.get(textnorm.basic_key(raw))
     if found:
         return _hit(found)
-    # 분야 접두어는 역할을 바꾸지 않는다: "개발 PL", "개발PL" -> PL.
-    # 약어 바로 앞이 영문·숫자면 적용하지 않는다 (DBA를 BA로 읽지 않게).
+    # 분야 접두어는 역할을 바꾸지 않는다: "개발 PL", "개발PL", "개발 P L" -> PL.
+    # 약어 안의 공백은 무시하고, 약어 바로 앞 글자는 원문에서 본다.
+    # 그 글자가 영문·숫자면 적용하지 않는다 (DBA를 BA로 읽지 않게. 'ABC BA'는 앞이 공백이라 BA).
     text = textnorm.nfkc(raw).upper()
+    compact = re.sub(r"\s+", "", text)
     for abbr, role_id in master.role_abbrs:
-        if len(text) > len(abbr) and text.endswith(abbr):
-            before = text[-len(abbr) - 1]
+        if len(compact) > len(abbr) and compact.endswith(abbr):
+            before = text[_start_of_last(text, len(abbr)) - 1]
             if not (before.isascii() and before.isalnum()):
                 return role_id, Method.SUFFIX
     return UNRESOLVED

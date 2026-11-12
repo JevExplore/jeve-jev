@@ -20,8 +20,6 @@ _PERIOD = re.compile(r"^\s*(\d{8})\s*-\s*(\d{8})\s*$")
 @dataclass
 class RowPieces:
     row_id: str
-    line: int                 # 같은 row_id 안에서 몇 번째 줄인지 (병합 행이 아니면 0)
-    merged: bool
     project_name: str
     domain: str
     client: str
@@ -48,7 +46,9 @@ def _split(text: str, delims: "re.Pattern", protect: Iterable[str]) -> List[str]
             held[token] = match.group(0)
             return token
 
-        text = re.sub(re.escape(term), hold, text, flags=re.IGNORECASE)
+        # 공백 차이는 무시한다: 'CI / CD 운영'도 'CI/CD 운영'으로 지킨다
+        pattern = r"\s*".join(re.escape(ch) for ch in term if not ch.isspace())
+        text = re.sub(pattern, hold, text, flags=re.IGNORECASE)
 
     pieces = []
     for part in delims.split(text):
@@ -96,12 +96,6 @@ def is_pre_hire(period_start: Optional[str], ax_start: Optional[str]) -> Optiona
     return period_start < ax_start
 
 
-def _spread(value: Optional[str], count: int, sep: str = "\n") -> List[str]:
-    """값이 count개로 나뉘어 있으면 나눠서, 아니면 같은 값을 count번 돌려준다."""
-    parts = [p.strip() for p in (value or "").split(sep)]
-    return parts if len(parts) == count else [value or ""] * count
-
-
 def preprocess_person(raw: dict, master: Master) -> List[RowPieces]:
     rows = []
     for row in raw.get("project") or []:
@@ -110,24 +104,17 @@ def preprocess_person(raw: dict, master: Master) -> List[RowPieces]:
         if count > 1:
             raise ValueError("병합 행: {}의 프로젝트명 칸에 프로젝트가 {}개 있습니다. "
                              "원천은 한 행에 한 프로젝트여야 합니다.".format(row.get("row_id"), count))
-        periods = _spread(row.get("period"), count)
-        clients = _spread(row.get("client"), count, " / ")
-        roles = _spread(row.get("role"), count)
-        techs = _spread(row.get("tech"), count)
-        for i in range(count):
-            start, end = parse_period(periods[i])
-            rows.append(RowPieces(
-                row_id=row["row_id"],
-                line=i,
-                merged=count > 1,
-                project_name=textnorm.nfkc(names[i]),
-                domain=textnorm.nfkc(row.get("domain")),
-                client=textnorm.nfkc(clients[i]),
-                achievement=row.get("achievement") or "",
-                role_pieces=split_role(roles[i], master.role_protect),
-                tech_pieces=split_tech(techs[i], master.tech_protect),
-                period_start=start,
-                period_end=end,
-                pre_hire=is_pre_hire(start, raw.get("ax_start_year")),
-            ))
+        start, end = parse_period(row.get("period"))
+        rows.append(RowPieces(
+            row_id=row["row_id"],
+            project_name=textnorm.nfkc(names[0]),
+            domain=textnorm.nfkc(row.get("domain")),
+            client=textnorm.nfkc(row.get("client")),
+            achievement=row.get("achievement") or "",
+            role_pieces=split_role(row.get("role"), master.role_protect),
+            tech_pieces=split_tech(row.get("tech"), master.tech_protect),
+            period_start=start,
+            period_end=end,
+            pre_hire=is_pre_hire(start, raw.get("ax_start_year")),
+        ))
     return rows

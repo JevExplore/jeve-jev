@@ -21,7 +21,7 @@ _PERSON_KEYS = ("person_id", "person_name", "start_year", "ax_start_year")
 def _entry(row: RowPieces, field: Field, raw: str, resolution: rules.Resolution) -> dict:
     entity_id, method = resolution
     return {
-        "row_id": row.row_id, "line": row.line, "field": field.value, "raw": raw, "id": entity_id,
+        "row_id": row.row_id, "field": field.value, "raw": raw, "id": entity_id,
         "method": method.value if method else None,
         "stage": (Stage.RULE if entity_id else Stage.PENDING).value,
     }
@@ -62,7 +62,7 @@ def _assemble(row: RowPieces, trace: List[dict], master: Master) -> dict:
         "project_id": project_id,
         "project_status": (Status.AUTO if project_done else Status.PENDING).value,
         "program_id": master.program_of.get(project_id),
-        # 프로젝트가 정해지면 도메인은 마스터를 따른다 (병합 행은 원천 도메인 칸이 하나뿐이다)
+        # 프로젝트가 정해지면 도메인은 마스터를 따른다
         "domain_id": project["domain_id"] if project else _decided_id(entries(Field.DOMAIN)),
         "client_id": client_id,
         "client_status": (Status.AUTO if client_id else Status.PENDING).value,
@@ -74,8 +74,6 @@ def _assemble(row: RowPieces, trace: List[dict], master: Master) -> dict:
         "period_start": row.period_start,
         "period_end": row.period_end,
     }
-    if row.merged:
-        out["merged_row"] = True
     return out
 
 
@@ -112,7 +110,7 @@ def normalize_all(raws: List[dict], master: Master, judge=None) -> Tuple[List[di
     summary: Dict[str, int] = {}
     if judge is not None:
         all_entries = [t for _, lines in people for _, trace in lines for t in trace]
-        rows = {(row.row_id, row.line): row for _, lines in people for row, _ in lines}
+        rows = {row.row_id: row for _, lines in people for row, _ in lines}
         summary.update(judge_surfaces(all_entries, QuestionBuilder(master), judge, rows))
 
     outputs, traces = [], []

@@ -74,11 +74,11 @@ def needs_recheck(entry: dict) -> bool:
             and prob is not None and RECHECK_FLOOR <= prob < AUTO_THRESHOLD)
 
 
-def _examples(entries: List[dict], rows: Dict[tuple, object], limit: int = 3) -> List[dict]:
+def _examples(entries: List[dict], rows: Dict[str, object], limit: int = 3) -> List[dict]:
     """표기가 나온 이력 중 서로 다른 프로젝트명 몇 개를 문맥 예시로 뽑는다."""
     examples, seen = [], set()
     for entry in entries:
-        row = rows.get((entry["row_id"], entry["line"]))
+        row = rows.get(entry["row_id"])
         if row is None or row.project_name in seen:
             continue
         seen.add(row.project_name)
@@ -124,14 +124,25 @@ class QuestionBuilder:
                 "칸": _SPEC[field][0]}
 
 
-def _batches(questions: Dict[str, dict], limit: int = BATCH_BYTES) -> List[Dict[str, dict]]:
-    """질문 JSON 크기의 합이 limit을 넘지 않게 묶는다."""
-    batches, current, size = [], {}, 0
+_MODEL_NAME_MARGIN = 64        # 요청에 들어갈 모델 이름 자리 (이름은 판정 모델마다 다르다)
+
+
+def _size(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _batches(questions: Dict[str, dict], state=None, limit: int = BATCH_BYTES) -> List[Dict[str, dict]]:
+    """보낼 요청 전체(state, 질문 ID, JSON 래퍼 포함)의 크기가 limit을 넘지 않게 묶는다.
+
+    질문 하나만으로 limit을 넘으면 나눌 수 없으므로 혼자 보낸다. 모델 한도까지 넘으면 _ask가 알린다.
+    """
+    base = _size({"model": "", "state": state, "questions": {}}) + _MODEL_NAME_MARGIN
+    batches, current, size = [], {}, base
     for qid, question in questions.items():
-        cost = len(json.dumps(question, ensure_ascii=False).encode("utf-8"))
+        cost = _size(qid) + _size(question) + 4      # '"q1": {...}, ' 의 ': '와 ', '
         if current and size + cost > limit:
             batches.append(current)
-            current, size = {}, 0
+            current, size = {}, base
         current[qid] = question
         size += cost
     return batches + ([current] if current else [])
@@ -150,10 +161,10 @@ def _ask(judge, state: dict, questions: Dict[str, dict]) -> Dict[str, dict]:
 
 
 def judge_surfaces(entries: Iterable[dict], builder: QuestionBuilder, judge,
-                   rows: Optional[Dict[tuple, object]] = None, threshold: float = AUTO_THRESHOLD) -> Dict[str, int]:
+                   rows: Optional[Dict[str, object]] = None, threshold: float = AUTO_THRESHOLD) -> Dict[str, int]:
     """미판정 항목의 표기를 칸별로 모아 표기마다 한 번 묻고, 같은 표기의 모든 항목에 적용한다.
 
-    rows((row_id, line) -> RowPieces)를 주면 재검토 구간의 표기를 이력 예시와 함께 다시 묻는다.
+    rows(row_id -> RowPieces)를 주면 재검토 구간의 표기를 이력 예시와 함께 다시 묻는다.
     물어본 고유 표기 수와 재검토한 표기 수를 돌려준다.
     """
     groups: Dict[Tuple[Field, str], List[dict]] = {}
@@ -166,7 +177,7 @@ def judge_surfaces(entries: Iterable[dict], builder: QuestionBuilder, judge,
     for field in _SPEC:
         surfaces = [raw for f, raw in groups if f is field]
         questions = {"q{}".format(i): builder.question(field, raw) for i, raw in enumerate(surfaces)}
-        for batch in _batches(questions):
+        for batch in _batches(questions, builder.state(field)):
             answers = _ask(judge, builder.state(field), batch)
             for qid in batch:
                 for entry in groups[(field, surfaces[int(qid[1:])])]:

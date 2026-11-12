@@ -117,10 +117,10 @@ class Score:
     def add_trace(self, trace: List[dict], gold_rows: Dict[str, List[dict]]) -> None:
         """판정 근거를 (칸, 단계, 방법)별로 세고 정답과 대조한다."""
         for t in trace:
-            golds = gold_rows.get(t["row_id"]) or []
-            if t.get("line", 0) >= len(golds):
+            golds = gold_rows.get(t["row_id"])
+            if not golds:
                 continue
-            gold = golds[t.get("line", 0)]
+            gold = golds[0]
             bucket = self.methods[(t["field"], t["stage"], t.get("method") or "-")]
             bucket["count"] += 1
             if t["field"] == "project" and t.get("method") == "pre_hire":

@@ -23,11 +23,11 @@ def loose_key(text: Optional[str]) -> str:
 
 
 def client_key(text: Optional[str]) -> str:
-    """법인 표기를 지운 키."""
-    s = nfkc(text)
+    """법인 표기를 지운 키. 공백을 먼저 지워 'Acme ( 주 )'와 'Acme (주)'가 같은 키가 되게 한다."""
+    s = basic_key(text)
     for form in LEGAL_FORMS:
         s = s.replace(form, "")
-    return basic_key(s)
+    return s
 
 
 def strip_version(text: Optional[str]) -> Optional[str]:

@@ -169,6 +169,26 @@ class LimitedJudge(FakeJudge):
         return super().ask(state, questions)
 
 
+class BatchSizeTest(unittest.TestCase):
+    """묶음 크기는 실제로 보낼 요청 전체(state, 모델 이름, 질문 ID, 래퍼)로 잰다. 데이터 없이 돈다."""
+
+    def test_whole_request_fits_limit(self):
+        state = {"작업": "가" * 3000, "칸": "기술"}
+        questions = {"q{}".format(i): {"type": "choice", "instructions": "나" * 500, "criteria": {"x": None}}
+                     for i in range(40)}
+        limit = 20_000
+        batches = _batches(questions, state, limit=limit)
+        self.assertEqual(sum(len(b) for b in batches), 40)
+        for batch in batches:
+            body = {"model": "jev-latest", "state": state, "questions": batch}
+            self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode("utf-8")), limit)
+
+    def test_oversized_question_goes_alone(self):
+        big = {"type": "choice", "instructions": "다" * 10_000, "criteria": {}}
+        batches = _batches({"q0": big, "q1": {"type": "choice", "criteria": {}}}, limit=1_000)
+        self.assertEqual([list(b) for b in batches], [["q0"], ["q1"]])
+
+
 @unittest.skipUnless(DATA_DIR.exists(), "공용 폴더 데이터가 없음")
 class BatchTest(unittest.TestCase):
     def test_batches_respect_size_limit(self):

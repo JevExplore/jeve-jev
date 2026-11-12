@@ -25,7 +25,7 @@ def _month(date: str) -> str:
 
 
 def _entry(row: RowPieces, **values) -> dict:
-    entry = {"row_id": row.row_id, "line": row.line, "field": Field.PROJECT.value, "raw": row.project_name,
+    entry = {"row_id": row.row_id, "field": Field.PROJECT.value, "raw": row.project_name,
              "id": None, "method": None, "stage": Stage.PENDING.value}
     entry.update(values)
     return entry
