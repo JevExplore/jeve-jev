@@ -14,7 +14,8 @@ def _resolve(path: Path) -> Path:
     if path.exists():
         return path
     current = Path(path.anchor)
-    for part in path.parts[1:]:
+    # 절대경로는 parts[0]이 anchor('/')라 건너뛰고, 상대경로는 첫 폴더부터 맞춘다
+    for part in (path.parts[1:] if path.anchor else path.parts):
         candidate = current / part
         if not candidate.exists() and current.is_dir():
             want = unicodedata.normalize("NFC", part)
