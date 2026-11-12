@@ -61,7 +61,7 @@ skeleton/normalized/   정규화 정답 200명, 3,700줄           채점만 읽
  "held_tech": [{"tech_id": "S0002", "proficiency": "상", "project_count": 15, "declared": true}]}
 ```
 
-- 원천 행 하나가 정답 한 줄이다. `row_id`는 사람 안에서 겹치지 않는다
+- 원천 행 하나가 정답 한 줄이다. `row_id`는 `{person_id}-{순번}` 꼴로 **전체에서** 겹치지 않는다 (판정·사람 확인 목록이 `row_id` 하나로 줄을 찾으므로 실행 시작 때 검사)
 - `client_id`는 고객사 칸에 적힌 그대로, 프로젝트 마스터의 고객사와 같다
 - `domain_id`는 프로젝트 마스터를 따른다
 - `role_id`는 하나. 조합 표기(`PM, PL`)와 `팀장`, `Architect`는 User2가 고른 값

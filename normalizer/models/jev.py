@@ -5,6 +5,7 @@
 """
 import hashlib
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -54,11 +55,19 @@ class DecisionCache:
     def __init__(self, path: Path = CACHE_PATH):
         self.path = path
         self.records: Dict[str, dict] = {}
+        self.broken = 0
         if path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
+                if not line.strip():
+                    continue
+                try:
                     record = json.loads(line)
                     self.records[record["key"]] = record
+                except (ValueError, KeyError, TypeError):
+                    # 쓰는 도중 끊긴 줄 등. 건너뛰고, 그 질문은 다음에 다시 묻는다
+                    self.broken += 1
+            if self.broken:
+                print("판정 기록에서 깨진 줄 {}개를 건너뜀: {}".format(self.broken, path), file=sys.stderr)
 
     @staticmethod
     def key(model: str, state, question: dict) -> str:

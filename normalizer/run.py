@@ -27,7 +27,7 @@ SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def check_ids(outputs: List[dict]) -> None:
-    """쓰기 전에 모든 person_id를 확인한다. 하나라도 이상하면 아무것도 쓰지 않고 멈춘다."""
+    """쓰기 전에 person_id(파일 이름 모양, 중복)와 row_id(전체에서 중복)를 확인한다. 하나라도 어긋나면 멈춘다."""
     seen = set()
     for person in outputs:
         pid = person.get("person_id")
@@ -37,6 +37,14 @@ def check_ids(outputs: List[dict]) -> None:
         if pid.casefold() in seen:
             raise SystemExit("person_id가 겹칩니다 (대소문자 무시, 한 사람의 결과가 다른 사람 것을 덮어씀): {}".format(pid))
         seen.add(pid.casefold())
+
+    # 판정 단계와 사람 확인 목록은 전체 사람의 줄을 row_id 하나로 찾는다. 겹치면 다른 사람의 문맥이 섞인다
+    rows = set()
+    for person in outputs:
+        for row in person.get("project") or []:
+            if row.get("row_id") in rows:
+                raise SystemExit("row_id가 겹칩니다 (전체에서 유일해야 함): {}".format(row.get("row_id")))
+            rows.add(row.get("row_id"))
 
 
 def remove_stale(directory: Path, keep: Iterable[str]) -> int:
