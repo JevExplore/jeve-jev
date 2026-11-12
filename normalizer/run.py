@@ -17,7 +17,7 @@ from typing import Iterable, List
 
 from .master import Master
 from .models.jev import JevJudge, JudgeError, ping
-from .paths import MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
+from .paths import DICT_DIR, MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
 from .pipeline import normalize_all
 from .review import build_review
 
@@ -47,6 +47,16 @@ def check_ids(outputs: List[dict]) -> None:
             rows.add(row.get("row_id"))
 
 
+DICTIONARY_FILES = ("client.json", "tech.json", "role.json")
+
+
+def check_dictionary(directory: Path) -> None:
+    """별칭 사전은 정식 입력이다. 빠지면 처리율만 조용히 떨어지므로 실행 전에 멈춘다."""
+    missing = [name for name in DICTIONARY_FILES if not (directory / name).exists()]
+    if missing:
+        raise SystemExit("별칭 사전이 없습니다: {} ({})".format(directory, ", ".join(missing)))
+
+
 def remove_stale(directory: Path, keep: Iterable[str]) -> int:
     """이번 원천에 없는 사람의 결과 파일을 지운다. 원천에서 빠진 사람의 예전 결과가 남지 않게 한다."""
     keep = set(keep)
@@ -66,8 +76,9 @@ def _write(path, data) -> None:
 
 
 def _run(use_judge: bool) -> None:
+    check_dictionary(DICT_DIR)
     judge = JevJudge.from_env() if use_judge else None
-    master = Master(MASTER_DIR)
+    master = Master(MASTER_DIR, DICT_DIR)
     raws = []
     for path in sorted(RAW_DIR.glob("*.json")):
         with path.open(encoding="utf-8") as f:
@@ -104,6 +115,7 @@ def _run(use_judge: bool) -> None:
         print("판정 모델: " + judge.summary())
     if stale:
         print("원천에 없는 사람의 예전 결과 {}개를 지움".format(stale))
+    print("별칭 사전: {} (버전 {})".format(DICT_DIR, master.dictionary_version))
     print("출력 위치: {}".format(OUTPUT_DIR))
 
 

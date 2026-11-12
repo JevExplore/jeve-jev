@@ -4,7 +4,8 @@ import unittest
 from types import SimpleNamespace
 
 from normalizer import textnorm
-from normalizer.master import Master
+from normalizer.constants import Method
+from normalizer.master import Master, build_alias_index
 from normalizer.paths import DATA_DIR, MASTER_DIR, RAW_DIR, ROOT
 from normalizer.score import GOLD_DIR, score_dirs
 from normalizer.stages import rules
@@ -61,12 +62,44 @@ class SpacingTest(unittest.TestCase):
         self.assertEqual(split_tech("CI, CD", protect), ["CI", "CD"])          # 보호 표기가 아니면 그대로 나눈다
 
     def test_role_suffix_ignores_spaces_inside_abbr(self):
-        master = SimpleNamespace(role_index={}, role_abbrs=[("PL", "R0003"), ("BA", "R0009")])
+        master = SimpleNamespace(role_index={}, role_alias={}, role_no_answer=set(),
+                                 role_abbrs=[("PL", "R0003"), ("BA", "R0009")])
         cases = {"개발 P L": "R0003", "개발 PL": "R0003", "개발PL": "R0003",
                  "ABC BA": "R0009",                     # 약어 앞이 공백이면 경계 (기존과 같음)
                  "DBA": None, "DB A": None}             # 약어 앞이 영문이면 적용하지 않음
         for raw, want in cases.items():
             self.assertEqual(rules.resolve_role(master, raw)[0], want, raw)
+
+
+class DictionaryTest(unittest.TestCase):
+    """별칭 사전: 마스터 이름으로 못 찾으면 사전에서 찾되, 문맥 확인 표기와 겹치는 키는 확정하지 않는다."""
+
+    ENTRIES = [
+        {"id": "C0016", "aliases": ["한국HP", "한국휴렛팩커드", "HP"], "context_required": ["HP"]},
+        {"id": "C0019", "aliases": ["SK(주)", "에스케이주식회사"]},
+        {"id": "C0020", "aliases": ["에스케이주식회사"]},                       # 두 코드로 가는 키
+    ]
+
+    def test_alias_index_excludes_context_and_ambiguous(self):
+        index = build_alias_index(self.ENTRIES, textnorm.client_key)
+        self.assertEqual(index[textnorm.client_key("한국휴렛팩커드(주)")][0], "C0016")   # 법인 표기 지운 키
+        self.assertNotIn(textnorm.client_key("HP"), index)                      # 문맥 확인
+        self.assertNotIn(textnorm.client_key("에스케이주식회사"), index)             # 여러 코드
+
+    def test_resolvers_use_dictionary_after_master(self):
+        master = SimpleNamespace(
+            client_index={}, client_alias=build_alias_index(self.ENTRIES, textnorm.client_key),
+            tech_index={"kubernetes": ("S0116", "name")}, tech_loose_index={},
+            tech_alias=build_alias_index([{"id": "S0116", "aliases": ["k8s"]}, {"id": "S0002", "aliases": ["Kubernetes"]}],
+                                         textnorm.basic_key),
+            role_index={}, role_alias=build_alias_index([{"id": "R0014", "aliases": ["Infra Engineer"]}], textnorm.basic_key),
+            role_no_answer={textnorm.basic_key("팀장")}, role_abbrs=[])
+        self.assertEqual(rules.resolve_client(master, "(주)한국휴렛팩커드"), ("C0016", Method.DICTIONARY))
+        self.assertEqual(rules.resolve_client(master, "HP"), rules.UNRESOLVED)
+        self.assertEqual(rules.resolve_tech(master, "K8S"), ("S0116", Method.DICTIONARY))
+        self.assertEqual(rules.resolve_tech(master, "Kubernetes"), ("S0116", Method.NAME))   # 마스터가 먼저
+        self.assertEqual(rules.resolve_role(master, "infra  engineer"), ("R0014", Method.DICTIONARY))
+        self.assertEqual(rules.resolve_role(master, "팀장"), (None, Method.NO_ANSWER))
 
 
 @unittest.skipUnless(HAS_DATA, "공용 폴더 데이터가 없음")

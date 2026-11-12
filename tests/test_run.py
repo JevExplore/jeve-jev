@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from normalizer.run import check_ids, remove_stale
+from normalizer.run import DICTIONARY_FILES, check_dictionary, check_ids, remove_stale
 
 
 def _dump(directory: Path, pid: str, data: dict) -> None:
@@ -21,6 +21,20 @@ class OutputFileTest(unittest.TestCase):
             removed = remove_stale(out, {"V0001", "V0002"})
             self.assertEqual(removed, 1)
             self.assertEqual(sorted(p.name for p in out.iterdir()), ["V0001.json", "V0002.json", "review"])
+
+    def test_missing_dictionary_stops_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            with self.assertRaises(SystemExit):                      # 폴더는 있는데 파일이 없음
+                check_dictionary(d)
+            for name in DICTIONARY_FILES[:2]:
+                (d / name).write_text("{}", encoding="utf-8")
+            with self.assertRaises(SystemExit):                      # 하나 빠짐
+                check_dictionary(d)
+            (d / DICTIONARY_FILES[2]).write_text("{}", encoding="utf-8")
+            check_dictionary(d)                                       # 다 있으면 통과
+            with self.assertRaises(SystemExit):
+                check_dictionary(d / "없는폴더")
 
     def test_check_ids(self):
         check_ids([{"person_id": "V0001"}, {"person_id": "EMP_12-3"}])

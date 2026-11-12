@@ -27,6 +27,7 @@ def _resolve(path: Path) -> Path:
 DATA_DIR = _resolve(Path(load_env().get("JEVE_DATA_DIR") or ROOT.parent / "JevE 공용폴더" / "팀 공유 데이터" / "skeleton"))
 RAW_DIR = DATA_DIR / "raw"
 MASTER_DIR = DATA_DIR / "master"
+DICT_DIR = DATA_DIR / "dictionary"        # 고객사·기술·역할 별칭 사전 (팀 공통, master 기준으로 만듦)
 OUTPUT_DIR = ROOT / "output"
 TRACE_DIR = OUTPUT_DIR / "trace"
 CACHE_PATH = ROOT / "cache" / "judgments.jsonl"

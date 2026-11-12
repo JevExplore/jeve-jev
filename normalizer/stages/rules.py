@@ -22,14 +22,18 @@ def resolve_domain(master: Master, raw: str) -> Resolution:
 
 
 def resolve_client(master: Master, raw: str) -> Resolution:
-    """법인 표기를 지우고 공시명·표시명·약어와 일치하면 확정."""
-    return _hit(master.client_index.get(textnorm.client_key(raw)))
+    """법인 표기를 지우고 공시명·표시명·약어와 일치하면 확정. 없으면 별칭 사전에서 찾는다."""
+    key = textnorm.client_key(raw)
+    return _hit(master.client_index.get(key) or master.client_alias.get(key))
 
 
 def resolve_tech(master: Master, raw: str) -> Resolution:
     found = master.tech_index.get(textnorm.basic_key(raw))
     if found:
         return found[0], Method.NAME
+    found = master.tech_alias.get(textnorm.basic_key(raw))
+    if found:
+        return found[0], Method.DICTIONARY
     found = master.tech_loose_index.get(textnorm.loose_key(raw))
     if found:
         return found[0], Method.LOOSE
@@ -54,9 +58,12 @@ def _start_of_last(text: str, n: int) -> int:
 
 
 def resolve_role(master: Master, raw: str) -> Resolution:
-    found = master.role_index.get(textnorm.basic_key(raw))
+    key = textnorm.basic_key(raw)
+    found = master.role_index.get(key) or master.role_alias.get(key)
     if found:
         return _hit(found)
+    if key in master.role_no_answer:            # 팀장, Architect 등: 이 표기만으로는 역할을 정할 수 없다
+        return None, Method.NO_ANSWER
     # 분야 접두어는 역할을 바꾸지 않는다: "개발 PL", "개발PL", "개발 P L" -> PL.
     # 약어 안의 공백은 무시하고, 약어 바로 앞 글자는 원문에서 본다.
     # 그 글자가 영문·숫자면 적용하지 않는다 (DBA를 BA로 읽지 않게. 'ABC BA'는 앞이 공백이라 BA).
