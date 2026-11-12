@@ -1,8 +1,7 @@
 """1단계 전처리: 원문 행을 판정할 조각으로 나눈다.
 
-병합 행(같은 기간 두 프로젝트를 한 행에 적음)은 프로젝트마다 한 줄로 나눈다.
-칸 값이 프로젝트 수만큼 나뉘어 있으면(줄바꿈, 고객사는 ' / ') 순서대로 나눠 주고,
-아니면 같은 값을 모든 줄에 준다.
+원천은 한 행이 한 프로젝트다. 프로젝트명 칸에 줄바꿈으로 프로젝트가 여럿 적힌
+병합 행은 데이터 규칙상 없으므로, 들어오면 조용히 나누지 않고 멈춘다.
 """
 import re
 from dataclasses import dataclass, field
@@ -108,6 +107,9 @@ def preprocess_person(raw: dict, master: Master) -> List[RowPieces]:
     for row in raw.get("project") or []:
         names = [n.strip() for n in (row.get("project_name") or "").split("\n") if n.strip()] or [""]
         count = len(names)
+        if count > 1:
+            raise ValueError("병합 행: {}의 프로젝트명 칸에 프로젝트가 {}개 있습니다. "
+                             "원천은 한 행에 한 프로젝트여야 합니다.".format(row.get("row_id"), count))
         periods = _spread(row.get("period"), count)
         clients = _spread(row.get("client"), count, " / ")
         roles = _spread(row.get("role"), count)

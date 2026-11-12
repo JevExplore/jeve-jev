@@ -30,6 +30,13 @@ class PreprocessTest(unittest.TestCase):
         self.assertEqual(split_role("PM, PL, AA"), ["PM", "PL", "AA"])
         self.assertEqual(split_role("프로젝트 PM; 사업 총괄 및 고객 보고"), ["프로젝트 PM"])
 
+    def test_merged_row_is_rejected(self):
+        """원천은 한 행 = 한 프로젝트. 병합 행이 들어오면 나누지 않고 멈춘다."""
+        row = {"row_id": "X0001-001", "project_name": "가 사업\n나 사업", "client": "SKT / SK하이닉스",
+               "period": "20250801 - 20251130\n20251201 - 20260331"}
+        with self.assertRaises(ValueError):
+            preprocess_person({"person_id": "X0001", "project": [row]}, master=None)
+
     def test_period_and_pre_hire(self):
         self.assertEqual(parse_period("20260105 - 20261231"), ("20260105", "20261231"))
         self.assertEqual(parse_period("1년 0개월"), (None, None))
@@ -46,18 +53,6 @@ class DataTest(unittest.TestCase):
     def resolves(self, resolver, cases):
         for raw, expected in cases.items():
             self.assertEqual(resolver(self.master, raw)[0], expected, raw)
-
-    def test_merged_row_is_split_per_project(self):
-        """스켈레톤에는 병합 행이 없지만 개발 DB 모양(줄바꿈, 고객사 ' / ')은 계속 나눌 수 있어야 한다."""
-        row = {"row_id": "X0001-001", "project_name": "가 사업\n나 사업", "domain": "통신", "client": "SKT / SK하이닉스",
-               "role": "PL\nPM", "tech": "Java\nPython", "achievement": "-",
-               "period": "20250801 - 20251130\n20251201 - 20260331"}
-        person = {"person_id": "X0001", "ax_start_year": "20000101", "project": [row]}
-        lines = preprocess_person(person, self.master)
-        self.assertEqual(len(lines), 2)
-        self.assertEqual([r.client for r in lines], ["SKT", "SK하이닉스"])
-        self.assertEqual([r.period_start for r in lines], ["20250801", "20251201"])
-        self.assertTrue(all(r.merged for r in lines))
 
     def test_rules(self):
         self.resolves(rules.resolve_client, {"주식회사 신한은행": "C0042", "㈜신한은행": "C0042", "SKT": "C0001",
