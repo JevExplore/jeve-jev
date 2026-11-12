@@ -10,13 +10,43 @@ python3 -m normalizer.run --ping     판정 모델 연결과 키 확인
 """
 import argparse
 import json
+import re
 from collections import Counter
+from pathlib import Path
+from typing import Iterable, List
 
 from .master import Master
 from .models.jev import JevJudge, JudgeError, ping
 from .paths import MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
 from .pipeline import normalize_all
 from .review import build_review
+
+
+# person_id는 파일 이름이 된다. 경로 문자('/', '..')가 섞이면 출력 폴더 밖에 쓸 수 있어 이 모양만 받는다.
+SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def check_ids(outputs: List[dict]) -> None:
+    """쓰기 전에 모든 person_id를 확인한다. 하나라도 이상하면 아무것도 쓰지 않고 멈춘다."""
+    seen = set()
+    for person in outputs:
+        pid = person.get("person_id")
+        if not isinstance(pid, str) or not SAFE_ID.fullmatch(pid):
+            raise SystemExit("person_id를 파일 이름으로 쓸 수 없습니다: {!r}".format(pid))
+        if pid in seen:
+            raise SystemExit("person_id가 겹칩니다 (한 사람의 결과가 다른 사람 것을 덮어씀): {}".format(pid))
+        seen.add(pid)
+
+
+def remove_stale(directory: Path, keep: Iterable[str]) -> int:
+    """이번 원천에 없는 사람의 결과 파일을 지운다. 원천에서 빠진 사람의 예전 결과가 남지 않게 한다."""
+    keep = set(keep)
+    removed = 0
+    for path in directory.glob("*.json"):
+        if path.stem not in keep:
+            path.unlink()
+            removed += 1
+    return removed
 
 
 def _write(path, data) -> None:
@@ -37,6 +67,7 @@ def _run(use_judge: bool) -> None:
         raise SystemExit("원문이 없습니다: {}".format(RAW_DIR))
 
     outputs, traces, summary = normalize_all(raws, master, judge)
+    check_ids(outputs)
     stages = Counter()
     for person, trace in zip(outputs, traces):
         _write(OUTPUT_DIR / "{}.json".format(person["person_id"]), person)
@@ -46,6 +77,8 @@ def _run(use_judge: bool) -> None:
     surfaces, review_rows = build_review(outputs, traces, master)
     _write(OUTPUT_DIR / "review" / "surfaces.json", surfaces)
     _write(OUTPUT_DIR / "review" / "rows.json", review_rows)
+    keep = {p["person_id"] for p in outputs}
+    stale = remove_stale(OUTPUT_DIR, keep) + remove_stale(TRACE_DIR, keep)
 
     rows = [r for p in outputs for r in p["project"]]
     print("{}명, {}줄 (원천 {}행)".format(len(outputs), len(rows), sum(len(r["project"]) for r in raws)))
@@ -60,6 +93,8 @@ def _run(use_judge: bool) -> None:
         len(surfaces), sum(s["count"] for s in surfaces), kinds["project"], kinds["role_multiple"]))
     if judge:
         print("판정 모델: " + judge.summary())
+    if stale:
+        print("원천에 없는 사람의 예전 결과 {}개를 지움".format(stale))
     print("출력 위치: {}".format(OUTPUT_DIR))
 
 
