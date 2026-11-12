@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Dict, Optional
 
 from ..config import load_env
@@ -22,6 +23,29 @@ class JudgeError(RuntimeError):
 
 class TokenLimitError(JudgeError):
     """요청이 모델 입력 한도를 넘음. 질문을 나눠 보내야 한다."""
+
+
+# 키를 실어 보내므로 https만 받는다. 내 컴퓨터에 띄운 가짜 서버로 시험할 때만 http를 허용한다.
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def check_base_url(base_url: str) -> None:
+    parsed = urlparse(base_url)
+    if parsed.scheme == "https" and parsed.hostname:
+        return
+    if parsed.scheme == "http" and parsed.hostname in LOCAL_HOSTS:
+        return
+    raise JudgeError("JEV_BASE_URL은 https 주소여야 합니다: {}".format(base_url))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """리다이렉트를 따라가지 않는다. 따라가면 Authorization 헤더가 다른 호스트로 갈 수 있다."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise JudgeError("Jev API가 다른 주소로 보냈습니다 ({} → {}). JEV_BASE_URL을 확인하세요.".format(code, newurl))
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class DecisionCache:
@@ -56,6 +80,7 @@ class JevJudge:
 
     def __init__(self, api_key: str, base_url: str, model: str,
                  cache: Optional[DecisionCache] = None, timeout: int = JEV_TIMEOUT_SEC):
+        check_base_url(base_url)
         self.api_key = api_key
         self.url = base_url.rstrip("/") + "/v1/systemone"
         self.model = model
@@ -108,7 +133,7 @@ class JevJudge:
         for attempt in range(JEV_MAX_RETRIES + 1):
             request = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with _OPENER.open(request, timeout=self.timeout) as response:
                     self.requests += 1
                     return json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as error:

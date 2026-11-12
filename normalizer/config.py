@@ -1,5 +1,6 @@
 """설정: 기본값 < .env < 환경 변수 순으로 덮어쓴다. 키(JEV_API_KEY)는 .env에만 둔다."""
 import os
+import re
 from pathlib import Path
 from typing import Dict
 
@@ -19,6 +20,7 @@ def load_env(path: Path = ROOT / ".env") -> Dict[str, str]:
         for line in path.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 key, value = line.split("=", 1)
+                value = re.sub(r"\s+#.*$", "", value)     # 값 뒤 주석: JEV_MODEL=jev-1.14  # 설명
                 value = value.strip().strip("\"'")
                 if value:
                     values[key.strip()] = value
