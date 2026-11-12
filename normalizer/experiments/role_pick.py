@@ -12,7 +12,7 @@ from ..constants import UNSURE_LABEL
 from ..master import Master
 from ..models.jev import JevJudge, JudgeError
 from ..paths import MASTER_DIR, OUTPUT_DIR, RAW_DIR
-from ..stages.judge import apply_answer, needs_recheck
+from ..decision import apply_answer, needs_recheck
 
 RESULT_PATH = OUTPUT_DIR / "experiments" / "role_pick.json"
 

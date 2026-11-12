@@ -7,7 +7,8 @@
 import json
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from ..constants import AUTO_THRESHOLD, BATCH_BYTES, NONE_LABEL, RECHECK_FLOOR, UNSURE_LABEL, Field, Stage
+from ..constants import AUTO_THRESHOLD, BATCH_BYTES, NONE_LABEL, UNSURE_LABEL, Field, Stage
+from ..decision import apply_answer, needs_recheck
 from ..master import Master
 from ..models.jev import TokenLimitError
 
@@ -40,38 +41,6 @@ _SPEC = {
         "어느 항목인지 정할 단서가 부족함",
     ),
 }
-
-
-def entity_id(label: Optional[str]) -> Optional[str]:
-    """보기 이름 'S0116 Kubernetes' -> 'S0116'. 공통 보기는 None."""
-    if not label or label in (NONE_LABEL, UNSURE_LABEL):
-        return None
-    return label.split(" ", 1)[0]
-
-
-def apply_answer(entry: dict, answer: dict, method: str, threshold: float = AUTO_THRESHOLD) -> None:
-    """판정 결과를 trace 항목에 적는다. 실체를 골랐고 확률이 기준 이상일 때만 확정(model).
-
-    재검토로 다시 적을 때는 첫 판정을 first에 남긴다.
-    """
-    if "choice" in entry:
-        entry["first"] = {"choice": entry["choice"], "prob": entry["prob"]}
-    label = answer.get("choice")
-    prob = (answer.get("probabilities") or {}).get(label)
-    found = entity_id(label)
-    decided = found is not None and prob is not None and prob >= threshold
-    entry.update({
-        "id": found, "method": method,
-        "stage": (Stage.MODEL if decided else Stage.REVIEW).value,
-        "choice": label, "prob": prob, "confidence": answer.get("confidence"),
-    })
-
-
-def needs_recheck(entry: dict) -> bool:
-    """실체를 골랐지만 확률이 재검토 구간인 판정 (아직 재검토하지 않은 것)."""
-    prob = entry.get("prob")
-    return (entry["stage"] == Stage.REVIEW.value and entry.get("id") is not None and "first" not in entry
-            and prob is not None and RECHECK_FLOOR <= prob < AUTO_THRESHOLD)
 
 
 def _examples(entries: List[dict], rows: Dict[str, object], limit: int = 3) -> List[dict]:
@@ -183,13 +152,21 @@ def judge_surfaces(entries: Iterable[dict], builder: QuestionBuilder, judge,
                 for entry in groups[(field, surfaces[int(qid[1:])])]:
                     apply_answer(entry, answers[qid], judge.name, threshold)
 
-    rechecked = 0
+    rechecked = too_long = 0
     for (field, raw), group in groups.items():
         if rows is None or not needs_recheck(group[0]):
             continue
         state = dict(builder.state(field), **{"표기": raw, "이 표기가 나온 이력 예시": _examples(group, rows)})
-        answer = judge.ask(state, {"q": builder.question(field, raw)})["q"]
+        try:
+            answer = judge.ask(state, {"q": builder.question(field, raw)})["q"]
+        except TokenLimitError:
+            # 질문이 하나라 나눌 수 없다. 이 표기 때문에 전체 실행을 멈추지 않고 사람 확인(review)으로 둔다
+            too_long += 1
+            continue
         for entry in group:
             apply_answer(entry, answer, judge.name + "_recheck", threshold)
         rechecked += 1
-    return {"판정한 고유 표기": len(groups), "재검토한 표기": rechecked}
+    summary = {"판정한 고유 표기": len(groups), "재검토한 표기": rechecked}
+    if too_long:
+        summary["재검토 입력 한도 초과 (사람 확인으로 둠)"] = too_long
+    return summary
