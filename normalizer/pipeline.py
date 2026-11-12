@@ -23,7 +23,7 @@ def _entry(row: RowPieces, field: Field, raw: str, resolution: rules.Resolution)
     return {
         "row_id": row.row_id, "field": field.value, "raw": raw, "id": entity_id,
         "method": method.value if method else None,
-        "stage": (Stage.RULE if entity_id else Stage.PENDING).value,
+        "stage": (Stage.RULE if entity_id else Stage.REVIEW if method is Method.NO_ANSWER else Stage.PENDING).value,
     }
 
 

@@ -11,7 +11,7 @@ from collections import Counter
 from ..constants import UNSURE_LABEL
 from ..master import Master
 from ..models.jev import JevJudge, JudgeError
-from ..paths import MASTER_DIR, OUTPUT_DIR, RAW_DIR
+from ..paths import DICT_DIR, MASTER_DIR, OUTPUT_DIR, RAW_DIR
 from ..decision import apply_answer, needs_recheck
 
 RESULT_PATH = OUTPUT_DIR / "experiments" / "role_pick.json"
@@ -73,7 +73,7 @@ def main() -> None:
     if not review_path.exists():
         raise SystemExit("사람 확인 목록이 없습니다. 먼저 python3 -m normalizer.run --judge")
     targets = [r for r in _load(review_path) if r["kind"] == "role_multiple"]
-    master = Master(MASTER_DIR)
+    master = Master(MASTER_DIR, DICT_DIR)
     roles = {r["id"]: r for r in master.roles}
     judge = JevJudge.from_env()
 

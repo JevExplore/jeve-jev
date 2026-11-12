@@ -17,7 +17,7 @@ from typing import Iterable, List
 
 from .master import Master
 from .models.jev import JevJudge, JudgeError, ping
-from .paths import MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
+from .paths import DICT_DIR, MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
 from .pipeline import normalize_all
 from .review import build_review
 
@@ -67,7 +67,7 @@ def _write(path, data) -> None:
 
 def _run(use_judge: bool) -> None:
     judge = JevJudge.from_env() if use_judge else None
-    master = Master(MASTER_DIR)
+    master = Master(MASTER_DIR, DICT_DIR)
     raws = []
     for path in sorted(RAW_DIR.glob("*.json")):
         with path.open(encoding="utf-8") as f:

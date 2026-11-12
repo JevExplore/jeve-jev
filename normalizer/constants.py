@@ -40,6 +40,8 @@ class Method(str, Enum):
     PRE_HIRE = "pre_hire"  # 입사 전 행이라 사내 프로젝트 없음
     PERIOD = "period"      # 고객사와 기간에 맞는 프로젝트가 하나뿐
     MASTER = "master"      # 확정된 프로젝트의 마스터 값을 가져옴
+    DICTIONARY = "dictionary"  # 별칭 사전(dictionary/)의 표기와 일치
+    NO_ANSWER = "no_answer"    # 사전이 '이 표기만으로 정할 수 없다'고 한 역할 표기 (팀장 등). 판정 모델 없이 사람 확인
 
 
 # 판정 모델에 주는 공통 보기
