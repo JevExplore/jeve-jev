@@ -39,7 +39,7 @@ def _by_row(rows: List[dict]) -> Dict[str, List[dict]]:
 
 class Score:
     def __init__(self) -> None:
-        self.lines = self.missing = self.clean = 0
+        self.lines = self.missing = self.clean = self.surplus = 0
         self.s: Dict[str, Counter] = defaultdict(Counter)
         self.methods: Dict[tuple, Counter] = defaultdict(Counter)
         self.errors: List[str] = []
@@ -51,6 +51,7 @@ class Score:
         self.lines += 1
         if out is None:
             self.missing += 1
+            self._count_missing(gold)
             return
         ok = True
         for key, label in SINGLE.items():
@@ -87,6 +88,23 @@ class Score:
                 self._error("{} {}: 출력 {} / 정답 {}".format(gold["row_id"], label, out.get(key), gold.get(key)))
         self.clean += ok
 
+    def _count_missing(self, gold: dict) -> None:
+        """출력이 없는 줄도 분모에 넣는다. 처리하지 못한 것으로 세서 처리율이 부풀지 않게 한다."""
+        for key in SINGLE:
+            self.s[key]["total"] += 1
+            self.s[key]["missing"] += 1
+        want = len(gold.get("tech_ids") or [])
+        self.s["tech"]["gold"] += want
+        self.s["tech"]["missing"] += want         # 출력 조각 수를 모르므로 정답 기술 수로 센다
+        for key in EXACT:
+            self.s[key]["total"] += 1
+        self._error("{}: 출력 없음".format(gold["row_id"]))
+
+    def add_surplus(self, row_id: str, count: int) -> None:
+        """정답에 없는 출력 줄 (중복 줄, 정답에 없는 row_id, 정답에 없는 사람)."""
+        self.surplus += count
+        self._error("{}: 정답에 없는 출력 줄 {}개".format(row_id, count))
+
     def add_held_tech(self, gold: List[dict], out: List[dict]) -> None:
         want, got = {x["tech_id"]: x for x in gold}, {x["tech_id"]: x for x in out}
         c = self.s["held_tech"]
@@ -118,8 +136,9 @@ class Score:
                 bucket["correct" if t["id"] == gold[t["field"] + "_id"] else "wrong"] += 1
 
     def report(self) -> None:
-        print("채점 대상: {}줄 (출력 없는 줄 {}개)".format(self.lines, self.missing))
-        print("모든 칸이 정답과 같은 줄: {}".format(_ratio(self.clean, self.lines)))
+        print("채점 대상: {}줄 (출력 없는 줄 {}개, 정답에 없는 출력 줄 {}개)".format(self.lines, self.missing, self.surplus))
+        # 정답에 없는 출력 줄도 분모에 넣는다. 남는 줄이 있으면 100%가 나오지 않는다.
+        print("모든 칸이 정답과 같은 줄: {}".format(_ratio(self.clean, self.lines + self.surplus)))
         print("\n{:<10} {:<20} {:<20} {}".format("칸", "정답률", "처리율", "비고"))
         for key, label in SINGLE.items():
             c = self.s[key]
@@ -128,7 +147,7 @@ class Score:
             print("{:<10} {:<20} {:<20} {}".format(label, _ratio(c["correct"], decided), _ratio(decided, c["total"]), note))
         c = self.s["tech"]
         print("{:<10} {:<20} {:<20} 재현율 {} | 사람 확인 조각 {}".format(
-            "기술", _ratio(c["tp"], c["decided"]), _ratio(c["decided"], c["decided"] + c["pending"]),
+            "기술", _ratio(c["tp"], c["decided"]), _ratio(c["decided"], c["decided"] + c["pending"] + c["missing"]),
             _ratio(c["tp"], c["gold"]).strip(), c["pending"]))
         for key, label in EXACT.items():
             print("{:<10} {:<20}".format(label, _ratio(self.s[key]["correct"], self.s[key]["total"])))
@@ -150,19 +169,29 @@ class Score:
 
 def score_dirs(output_dir: Path, gold_dir: Path = GOLD_DIR) -> Score:
     score = Score()
-    for gold_path in sorted(gold_dir.glob("*.json")):
+    gold_paths = sorted(gold_dir.glob("*.json"))
+    for gold_path in gold_paths:
         gold = _load(gold_path)
         out_path = output_dir / gold_path.name
         out = _load(out_path) if out_path.exists() else {"project": [], "held_tech": []}
-        gold_rows, out_rows = _by_row(gold["project"]), _by_row(out["project"])
+        gold_rows, out_rows = _by_row(gold["project"]), _by_row(out.get("project") or [])
         for row_id, golds in gold_rows.items():
             outs = out_rows.get(row_id, [])
             for i, gold_line in enumerate(golds):
                 score.add_line(gold_line, outs[i] if i < len(outs) else None)
+        for row_id, outs in out_rows.items():
+            extra = len(outs) - len(gold_rows.get(row_id, []))
+            if extra > 0:
+                score.add_surplus(row_id, extra)
         score.add_held_tech(gold.get("held_tech") or [], out.get("held_tech") or [])
         trace_path = output_dir / "trace" / gold_path.name
         if trace_path.exists():
             score.add_trace(_load(trace_path), gold_rows)
+    gold_names = {p.name for p in gold_paths}
+    for out_path in sorted(output_dir.glob("*.json")):
+        if out_path.name not in gold_names:          # 정답에 없는 사람
+            for row_id, outs in _by_row(_load(out_path).get("project") or []).items():
+                score.add_surplus(row_id, len(outs))
     return score
 
 
