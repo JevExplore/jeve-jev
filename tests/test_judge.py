@@ -1,6 +1,7 @@
 """판정 단계 테스트. 실제 API 대신 정해진 답을 돌려주는 가짜 판정 모델을 쓴다."""
 import json
 import unittest
+from types import SimpleNamespace
 
 from normalizer.constants import NONE_LABEL, Field
 from normalizer.master import Master
@@ -8,7 +9,7 @@ from normalizer.paths import DATA_DIR, MASTER_DIR, RAW_DIR
 from normalizer.pipeline import normalize_all
 from normalizer.review import build_review
 from normalizer.models.jev import TokenLimitError
-from normalizer.stages.judge import QuestionBuilder, _batches
+from normalizer.stages.judge import QuestionBuilder, _batches, judge_surfaces
 
 # 가짜 모델의 답: 기술 표기는 모두 S0002, 역할 표기는 모두 '해당 없음', 고객사 표기는 보기의 첫 고객사.
 TECH_PICK = "S0002"
@@ -204,6 +205,33 @@ class BatchTest(unittest.TestCase):
         _, traces, summary = normalize_all([raw], Master(MASTER_DIR), LimitedJudge())
         self.assertGreater(summary["판정한 고유 표기"], 3)
         self.assertFalse([t for t in traces[0] if t["field"] != "project" and t["stage"] == "pending"])
+
+
+class _StubBuilder:
+    def state(self, field):
+        return {"칸": field.value}
+
+    def question(self, field, raw):
+        return {"type": "choice", "instructions": raw, "criteria": {"S0001 Java": None}}
+
+class _RecheckTooLong:
+    """1차 판정은 재검토 구간(0.8)으로 답하고, 재검토 질문에는 입력 한도 초과를 낸다."""
+    name = "fake"
+
+    def ask(self, state, questions):
+        if "표기" in state:
+            raise TokenLimitError("입력 한도 초과")
+        return {qid: {"choice": "S0001 Java", "probabilities": {"S0001 Java": 0.8}} for qid in questions}
+
+class RecheckTokenLimitTest(unittest.TestCase):
+    """재검토 질문이 입력 한도를 넘어도 전체 실행을 멈추지 않는다. 데이터 없이 돈다."""
+    def test_token_limit_on_recheck_keeps_review_and_continues(self):
+        entry = {"row_id": "V0001-001", "field": Field.TECH.value, "raw": "자바", "id": None, "stage": "pending"}
+        row = SimpleNamespace(project_name="A", client="B", role_pieces=[], tech_pieces=["자바"])
+        summary = judge_surfaces([entry], _StubBuilder(), _RecheckTooLong(), rows={"V0001-001": row})
+        self.assertEqual(entry["stage"], "review")                  # 확정하지 않고 사람 확인
+        self.assertEqual(summary["재검토한 표기"], 0)
+        self.assertEqual(summary["재검토 입력 한도 초과 (사람 확인으로 둠)"], 1)
 
 
 if __name__ == "__main__":
