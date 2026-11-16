@@ -2,6 +2,7 @@
 import time
 
 from . import PROMPT_VERSION, prompts
+from .prompts import CLIENT_PROJECT_PROMPT_VERSION
 from .data import FIELDS
 
 # User2로 보내는 이유. 자동 확정 조건(사전 완전일치, 또는 보기 확률이 기준 이상)을 못 채우면 모두 여기로 간다.
@@ -11,6 +12,10 @@ REASONS = {
     "NOT_LISTED": "master 목록에 없음 (추가 후보)",
     "END_LOW": "끝내는 확률이 낮음 (빠진 표현이 있을 수 있음)",
     "LIMIT": "최대 회차 도달 또는 응답 형식 오류",
+    "NO_CANDIDATE": "고객사와 기간에 맞는 프로젝트 후보가 없음",
+    "CLIENT_MISMATCH": "고른 프로젝트의 고객사가 확정한 고객사와 다름",
+    "PERIOD_FORMAT": "기간을 읽을 수 없음",
+    "DOMAIN_UNKNOWN": "도메인이 master 이름과 맞지 않음",
 }
 
 # User2가 판단할 때 함께 보는 같은 이력의 다른 칸. Jev에는 보내지 않는다.
@@ -44,3 +49,11 @@ def build_review_card(row_id, field, raw, result, model=None, row=None, profile=
                   "calls": result["calls"], "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                   "steps": result["steps"]},
     }
+
+
+def finish_client_project(result, model=None):
+    """고객사 → 프로젝트 결과에 검토 이유 설명, 검토 필요 여부, 추적 정보를 붙인다."""
+    issues = [dict(issue, reason_text=REASONS[issue["reason"]]) for issue in result["issues"]]
+    return dict(result, issues=issues, is_review_needed=bool(issues),
+                trace={"model": model, "prompt_version": CLIENT_PROJECT_PROMPT_VERSION,
+                       "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")})

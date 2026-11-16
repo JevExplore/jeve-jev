@@ -24,6 +24,7 @@ FIELDS = {
 }
 
 BLANK_VALUES = ("", "-", "없음", "N/A")
+PERIOD_PATTERN = re.compile(r"\s*(\d{8})\s*-\s*(\d{8})\s*")
 
 
 def read_json(path):
@@ -78,3 +79,11 @@ def load_dictionary(path):
 
 def is_blank(raw):
     return not isinstance(raw, str) or raw.strip() in BLANK_VALUES
+
+
+def parse_period(text):
+    """'20250901 - 20260225' → ('20250901', '20260225'). 형식이 다르거나 시작이 끝보다 늦으면 None."""
+    match = PERIOD_PATTERN.fullmatch(text) if isinstance(text, str) else None
+    if not match or match.group(1) > match.group(2):
+        return None
+    return match.group(1), match.group(2)

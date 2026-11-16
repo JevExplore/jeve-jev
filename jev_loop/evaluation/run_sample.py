@@ -15,7 +15,7 @@ from pathlib import Path
 from .. import prompts
 from ..data import find_row, read_json
 from ..jev_client import jev_client_from_env
-from ..project_row import load_field_resources, normalize_field_card
+from ..project_row import load_resources, normalize_field_card
 from ..settings import OUTPUT_DIR, data_dir, load_env
 
 SAMPLE_PATH = Path(__file__).resolve().parent / "sample370.json"
@@ -80,7 +80,7 @@ def main(arguments=None):
     field = arguments[0]
     prompts.set_language(arguments[1] if len(arguments) > 1 else "ko")
     load_env()
-    resources = load_field_resources((field,))
+    resources = load_resources((field,))
     ask_jev = jev_client_from_env()
     sample = read_json(SAMPLE_PATH)
 
