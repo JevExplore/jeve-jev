@@ -3,10 +3,10 @@ import threading
 import unittest
 
 from jev_loop.__main__ import format_project_row
-from jev_loop.evaluation.run_sample import summarize
+from jev_loop.evaluate import summarize
 from jev_loop.project_row import normalize_project_row, parse_common
 from jev_loop.prompts import NO_MORE
-from jev_loop.settings import data_dir
+from jev_loop.data import data_dir
 from tests.test_jev_loop_client_project import MASTERS
 
 TECH_CATALOG = {"S0041 Java": ("S0041", "언어", "Java"), "S0070 Oracle": ("S0070", "DB", "Oracle")}

@@ -9,7 +9,7 @@ from jev_loop.data import load_dictionary
 from jev_loop.field_pipeline import candidates, normalize_field, signals, split_clean_pieces
 from jev_loop.jev_client import endpoint
 from jev_loop.prompts import NO_MORE, NOT_APPLICABLE, NOT_LISTED, UNSURE, prompt_text
-from jev_loop.review_card import REASONS, build_review_card, card_context
+from jev_loop.project_row import REASONS, build_review_card, card_context
 
 CATALOG = {
     "S0041 Java": ("S0041", "언어", "Java"),
@@ -208,14 +208,14 @@ class ReviewCard(unittest.TestCase):
         row = {"row_id": "V1-001", "project_name": "네트워크 운용", "client": "SKT", "domain": "통신",
                "period": "20130101 - 20130624", "role": "OSS 운영", "tech": "모니터링", "achievement": "로그 정리"}
         profile = {"job_profile": [{"job": "IT Service Operation", "skillset": "Application Maintenance", "x": 1}]}
-        context = card_context("tech", row, profile)
+        context = card_context(("tech",), row, profile)
         self.assertNotIn("tech", context["row"])
         self.assertEqual(context["row"]["role"], "OSS 운영")
         self.assertEqual(context["row"]["achievement"], "로그 정리")
         self.assertEqual(context["person"]["job_profile"],
                          [{"job": "IT Service Operation", "skillset": "Application Maintenance"}])
-        self.assertNotIn("role", card_context("role", row)["row"])
-        self.assertEqual(card_context("tech"), {})
+        self.assertNotIn("role", card_context(("role",), row)["row"])
+        self.assertEqual(card_context(("tech",)), {})
 
 
 class DictionaryLoader(unittest.TestCase):
