@@ -1,71 +1,59 @@
-"""고객사 → 프로젝트 갈래. 이력 한 건의 도메인, 고객사, 프로젝트, 프로그램을 정한다.
+"""고객사 → 프로젝트 갈래. 고객사는 이력 한 건에 하나(1:1)이고, 프로젝트는 master 프로젝트와 맞춘다.
 
-1. 도메인: master 이름과 완전일치
-2. 고객사: 사전 완전일치면 확정, 아니면 Jev Choice (고객사 60개 + 목록에 없음, 판단 불가)
-3. 프로젝트 (입사 전 이력이거나 기간을 못 읽으면 건너뜀)
-   - 후보: 확정 고객사 + 참여 기간을 품는 프로젝트. 고객사가 없거나 후보가 없으면 기간만으로 넓힌다
-   - 후보가 하나여도 Jev에 묻는다. state에는 프로젝트명, 고객사, 도메인, 기간, 주요성과를 넣는다
-4. 맞추기
-   - 고객사를 못 정했는데 넓혀 찾은 프로젝트가 확정되면 그 프로젝트의 고객사로 채운다 (via project)
-   - 넓혀 찾은 프로젝트의 고객사가 확정 고객사와 다르면 CLIENT_MISMATCH 검토
-5. 프로그램: 확정 프로젝트가 속한 사업 묶음
+1. 고객사: 사전 완전일치면 확정, 아니면 Jev Choice (master 고객사 + 목록에 없음, 판단 불가)
+   - 확신이 낮으면 User2. 고객사가 확정되기 전에는 프로젝트를 찾지 않는다
+   - 목록에 없는 고객사 + 입사 전 이력 → 새 고객사로 등록 대기 (프로젝트 없이 그래프에 연결)
+2. 프로젝트 (고객사 확정 + 입사 후): 그 고객사의 프로젝트로 Jev Choice
+   - 참여 기간을 품는 프로젝트가 있으면 그것만, 없으면 그 고객사 프로젝트 전체를 보기로
+   - 목록에 없음이면 SK(주) 프로젝트로 한 번 더. 나오면 고객사를 SK(주)로 바꾸고 프로젝트 확정
+   - 그래도 없거나 확신이 낮으면 User2
+3. 도메인과 프로그램은 정규화 대상이 아니다. 프로젝트가 정해지면 프로젝트의 것, 없으면 고객사의 도메인
 
 결과 키는 정답(normalized)과 같은 이름(pre_hire, project_id, program_id, domain_id, client_id,
-period_start, period_end)에 issues, steps, calls, via를 더한 것이다.
+period_start, period_end)에 new_client, issues, steps, calls, via를 더한 것이다.
 """
 from difflib import SequenceMatcher
-from pathlib import Path
 
-from .data import is_blank, lookup_key, read_json
+from .data import is_blank, lookup_key, master_path, read_json
 from .field_pipeline import DEFAULT_THRESHOLD, make_issue, master_criteria, read_choice
 from .prompts import (CLIENT_INSTRUCTIONS, CLIENT_NOT_LISTED, CLIENT_UNSURE, NOT_LISTED, PROJECT_INSTRUCTIONS,
                       PROJECT_NOT_LISTED, PROJECT_UNSURE, UNSURE)
-from .settings import data_dir
 
-MAXIMUM_PROJECT_OPTIONS = 250   # Choice 보기 한도 255에서 끝내는 보기 자리를 뺀 값
+HOLDING_CLIENT_NAME = "SK(주)"   # 계열사 표기로 적혀도 계약이 SK(주)인 프로젝트가 있다
+MAXIMUM_PROJECT_OPTIONS = 250    # Choice 보기 한도 255에서 끝내는 보기 자리를 뺀 값
 
 
-def load_client_project_masters(master_dir=None):
-    master_dir = Path(master_dir or data_dir() / "master")
-    clients = read_json(master_dir / "client.json")
-    projects = read_json(master_dir / "project_master.json")
-    programs = read_json(master_dir / "program.json")
-    domains = read_json(master_dir / "domain.json")
-    domain_name = {domain["id"]: domain["name"] for domain in domains}
-    client_catalog = {}
+def build_client_project_masters(clients, projects, programs):
+    """master 목록 → 갈래에서 쓰는 조회표."""
+    client_catalog, client_name = {}, {}
     for client in clients:
         display_name = client.get("display_name") or client["name"]
-        description = []
-        if client.get("name") and client["name"] != client.get("display_name"):
-            description.append("법인명 " + client["name"])
+        description = ["법인명 " + client["name"]] if client["name"] != display_name else []
         if client.get("abbr"):
             description.append("약칭 " + client["abbr"])
-        description.append("도메인 " + domain_name.get(client.get("domain_id"), "-"))
-        client_catalog["{} {}".format(client["id"], display_name)] = (client["id"], ", ".join(description), display_name)
+        client_catalog["{} {}".format(client["id"], display_name)] = (client["id"], ", ".join(description) or None,
+                                                                       display_name)
+        client_name[client["id"]] = display_name
+    projects_by_client = {}
+    for project in projects:
+        projects_by_client.setdefault(project["client_id"], []).append(project)
+    holding = [client_id for client_id, name in client_name.items() if name == HOLDING_CLIENT_NAME]
     return {
         "client_catalog": client_catalog,
-        "client_name": {client["id"]: client.get("display_name") or client["name"] for client in clients},
-        "projects": projects,
+        "client_name": client_name,
+        "client_domain": {client["id"]: client.get("domain_id") for client in clients},
+        "projects_by_client": projects_by_client,
         "project_by_id": {project["id"]: project for project in projects},
         "program_of": {project_id: program["id"] for program in programs
                        for project_id in program.get("project_ids", [])},
-        "domain_id": {domain["name"]: domain["id"] for domain in domains},
+        "holding_client_id": holding[0] if holding else None,
     }
 
 
-def project_candidates(projects, start, end, client_id=None):
-    """참여 기간을 품는 프로젝트. 고객사를 알면 그 고객사로 좁힌다."""
-    return [project for project in projects
-            if project["start_date"] <= start and project["end_date"] >= end
-            and (client_id is None or project["client_id"] == client_id)]
-
-
-def trim_project_candidates(projects, text, limit=MAXIMUM_PROJECT_OPTIONS):
-    """보기 한도를 넘으면 프로젝트명과 성과 글자 겹침이 큰 순으로 자른다. 정답이 빠질 수 있어 단계에 기록한다."""
-    if len(projects) <= limit:
-        return projects, False
-    ranked = sorted(projects, key=lambda project: -SequenceMatcher(None, project["name"], text).ratio())
-    return ranked[:limit], True
+def load_client_project_masters(master_dir=None):
+    return build_client_project_masters(read_json(master_path("client.json", master_dir)),
+                                        read_json(master_path("project_master.json", master_dir)),
+                                        read_json(master_path("program.json", master_dir)))
 
 
 def field_issue(field, reason, target, answer=None, catalog=None, picked=None):
@@ -73,9 +61,10 @@ def field_issue(field, reason, target, answer=None, catalog=None, picked=None):
 
 
 def resolve_client(raw_client, row, ask_jev, masters, client_dictionary, threshold=DEFAULT_THRESHOLD):
-    """고객사 하나 → {value, issues, calls, step}. value는 확정값이거나 None."""
+    """고객사 하나 → {value, is_new_client, issues, calls, step}."""
     catalog = masters["client_catalog"]
-    output = {"value": None, "issues": [], "calls": 0, "step": {"field": "client", "text": raw_client}}
+    output = {"value": None, "is_new_client": False, "issues": [], "calls": 0,
+              "step": {"field": "client", "text": raw_client}}
     if is_blank(raw_client):
         output["step"]["path"] = "blank"
         return output
@@ -96,9 +85,11 @@ def resolve_client(raw_client, row, ask_jev, masters, client_dictionary, thresho
     output["step"].update(path="jev", choice=choice, prob=probability)
     if choice is None:
         output["issues"].append(field_issue("client", "LIMIT", raw_client, answer, catalog))
-    elif choice in (NOT_LISTED, UNSURE):
-        reason = "NOT_LISTED" if choice == NOT_LISTED else "UNSURE"
-        output["issues"].append(field_issue("client", reason, raw_client, answer, catalog))
+    elif choice == NOT_LISTED:
+        output["is_new_client"] = probability >= threshold
+        output["issues"].append(field_issue("client", "NOT_LISTED", raw_client, answer, catalog))
+    elif choice == UNSURE:
+        output["issues"].append(field_issue("client", "UNSURE", raw_client, answer, catalog))
     else:
         item_id, _, name = catalog[choice]
         entry = {"id": item_id, "name": name, "prob": round(probability, 3), "via": "jev"}
@@ -109,29 +100,21 @@ def resolve_client(raw_client, row, ask_jev, masters, client_dictionary, thresho
     return output
 
 
-def resolve_project(row, period, client, ask_jev, masters, threshold=DEFAULT_THRESHOLD, use_achievement=True):
-    """프로젝트 하나. client는 resolve_client의 확정값(없으면 None)."""
-    output = {"value": None, "issues": [], "calls": 0, "step": {"field": "project"}}
-    start, end = period
-    client_id = client["id"] if client else None
-    options = project_candidates(masters["projects"], start, end, client_id) if client_id else []
-    scope = "client+period"
-    if not options:
-        options = project_candidates(masters["projects"], start, end)
-        scope = "period"
-    text = (row.get("project_name") or "") + " " + (row.get("achievement") or "")
-    options, is_trimmed = trim_project_candidates(options, text)
-    output["step"].update(scope=scope, candidates=len(options), trimmed=is_trimmed)
-    target = row.get("project_name")
-    if not options:
-        output["issues"].append(field_issue("project", "NO_CANDIDATE", target))
-        return output
-    client_name = masters["client_name"]
+def project_options(projects, start, end, text):
+    """참여 기간을 품는 프로젝트가 있으면 그것만, 없으면 전체. 보기 한도를 넘으면 이름이 비슷한 순으로 자른다."""
+    in_period = [project for project in projects if project["start_date"] <= start and project["end_date"] >= end]
+    options, scope = (in_period, "period") if in_period else (list(projects), "client")
+    if len(options) > MAXIMUM_PROJECT_OPTIONS:
+        options = sorted(options, key=lambda project: -SequenceMatcher(None, project["name"], text).ratio())
+        options = options[:MAXIMUM_PROJECT_OPTIONS]
+        scope += "+trimmed"
+    return options, scope
+
+
+def ask_project(row, options, ask_jev, use_achievement):
     catalog = {"{} {}".format(project["id"], project["name"]): (
-        project["id"],
-        "고객사 {}, 기간 {}~{}".format(client_name.get(project["client_id"], project["client_id"]),
-                                   project["start_date"], project["end_date"]),
-        project["name"]) for project in options}
+        project["id"], "기간 {}~{}".format(project["start_date"], project["end_date"]), project["name"])
+        for project in options}
     criteria = master_criteria(catalog)
     criteria[NOT_LISTED] = PROJECT_NOT_LISTED
     criteria[UNSURE] = PROJECT_UNSURE
@@ -141,25 +124,48 @@ def resolve_project(row, period, client, ask_jev, masters, threshold=DEFAULT_THR
         state["주요성과"] = row.get("achievement")
     question = {"type": "choice", "instructions": PROJECT_INSTRUCTIONS, "criteria": criteria}
     answer = ask_jev(state, {"project": question})["project"]
-    output["calls"] = 1
-    choice, probability = read_choice(answer, criteria)
-    output["step"].update(choice=choice, prob=probability)
-    if choice is None:
-        output["issues"].append(field_issue("project", "LIMIT", target, answer, catalog))
+    return catalog, answer, read_choice(answer, criteria)
+
+
+def resolve_project(row, period, client_id, ask_jev, masters, threshold=DEFAULT_THRESHOLD, use_achievement=True):
+    """확정 고객사의 프로젝트 → 못 찾으면 SK(주)의 프로젝트. {value, issues, calls, steps}."""
+    output = {"value": None, "issues": [], "calls": 0, "steps": []}
+    target = row.get("project_name")
+    text = (target or "") + " " + (row.get("achievement") or "")
+    holding = masters["holding_client_id"]
+    tiers = [client_id] + ([holding] if holding and holding != client_id else [])
+    last_not_listed = None
+    for tier_client in tiers:
+        options, scope = project_options(masters["projects_by_client"].get(tier_client, []), period[0], period[1],
+                                         text)
+        step = {"field": "project", "client_id": tier_client, "scope": scope, "candidates": len(options)}
+        output["steps"].append(step)
+        if not options:
+            continue
+        catalog, answer, (choice, probability) = ask_project(row, options, ask_jev, use_achievement)
+        output["calls"] += 1
+        step.update(choice=choice, prob=probability)
+        if choice is None:
+            output["issues"].append(field_issue("project", "LIMIT", target, answer, catalog))
+            return output
+        if choice == NOT_LISTED:
+            last_not_listed = (answer, catalog)
+            continue
+        if choice == UNSURE:
+            output["issues"].append(field_issue("project", "UNSURE", target, answer, catalog))
+            return output
+        item_id, _, name = catalog[choice]
+        entry = {"id": item_id, "name": name, "prob": round(probability, 3), "via": "jev", "client_id": tier_client}
+        if probability >= threshold:
+            output["value"] = entry
+        else:
+            output["issues"].append(field_issue("project", "LOW_PROB", target, answer, catalog, entry))
         return output
-    if choice in (NOT_LISTED, UNSURE):
-        reason = "NOT_LISTED" if choice == NOT_LISTED else "UNSURE"
-        output["issues"].append(field_issue("project", reason, target, answer, catalog))
-        return output
-    item_id, _, name = catalog[choice]
-    entry = {"id": item_id, "name": name, "prob": round(probability, 3), "via": "jev", "scope": scope}
-    project = masters["project_by_id"][item_id]
-    if client_id and project["client_id"] != client_id:
-        output["issues"].append(field_issue("project", "CLIENT_MISMATCH", target, answer, catalog, entry))
-    elif probability >= threshold:
-        output["value"] = entry
+    if last_not_listed:
+        answer, catalog = last_not_listed
+        output["issues"].append(field_issue("project", "NOT_LISTED", target, answer, catalog))
     else:
-        output["issues"].append(field_issue("project", "LOW_PROB", target, answer, catalog, entry))
+        output["issues"].append(field_issue("project", "NO_CANDIDATE", target))
     return output
 
 
@@ -167,44 +173,47 @@ def normalize_client_project(row, common, ask_jev, masters, client_dictionary=No
                              threshold=DEFAULT_THRESHOLD, use_achievement=True):
     """common은 project_row.parse_common의 결과(기간, 입사 전 여부)."""
     result = {"row_id": row["row_id"], "pre_hire": common["is_before_joining"], "project_id": None,
-              "program_id": None, "domain_id": None, "client_id": None,
+              "program_id": None, "domain_id": None, "client_id": None, "new_client": None,
               "period_start": common["period_start"], "period_end": common["period_end"],
               "issues": [], "steps": [], "calls": 0, "via": {}}
-    has_period = common["period_start"] is not None
-    if not has_period:
-        result["issues"].append(field_issue("period", "PERIOD_FORMAT", row.get("period")))
-
-    domain = row.get("domain")
-    if not is_blank(domain):
-        result["domain_id"] = masters["domain_id"].get(domain)
-        if result["domain_id"] is None:
-            result["issues"].append(field_issue("domain", "DOMAIN_UNKNOWN", domain))
-
     client = resolve_client(row.get("client"), row, ask_jev, masters, client_dictionary, threshold)
     result["calls"] += client["calls"]
     result["steps"].append(client["step"])
-    if client["value"]:
-        result["client_id"] = client["value"]["id"]
-        result["via"]["client"] = client["value"]["via"]
-
-    if not has_period or result["pre_hire"]:
-        result["issues"] += client["issues"]
+    if not client["value"]:
+        if client["is_new_client"] and common["is_before_joining"] is True:
+            result["new_client"] = row.get("client").strip()
+            result["issues"].append(field_issue("client", "NEW_CLIENT", row.get("client")))
+        else:
+            result["issues"] += client["issues"]
         return result
 
-    period = (common["period_start"], common["period_end"])
-    project = resolve_project(row, period, client["value"], ask_jev, masters, threshold, use_achievement)
+    client_id = client["value"]["id"]
+    result["client_id"] = client_id
+    result["via"]["client"] = client["value"]["via"]
+    result["domain_id"] = masters["client_domain"].get(client_id)
+    if common["period_start"] is None:
+        result["issues"].append(field_issue("period", "PERIOD_FORMAT", row.get("period")))
+        return result
+    if common["is_before_joining"] is None:
+        result["issues"].append(field_issue("period", "HIRE_DATE_UNKNOWN", row.get("period")))
+        return result
+    if common["is_before_joining"]:
+        return result
+
+    project = resolve_project(row, (common["period_start"], common["period_end"]), client_id, ask_jev, masters,
+                              threshold, use_achievement)
     result["calls"] += project["calls"]
-    result["steps"].append(project["step"])
+    result["steps"] += project["steps"]
     result["issues"] += project["issues"]
     if project["value"]:
         project_id = project["value"]["id"]
+        master_project = masters["project_by_id"][project_id]
         result["project_id"] = project_id
         result["program_id"] = masters["program_of"].get(project_id)
+        result["domain_id"] = master_project.get("domain_id") or result["domain_id"]
         result["via"]["project"] = project["value"]["via"]
-        if result["client_id"] is None:
-            # 고객사를 못 정했는데 기간으로 넓게 찾은 프로젝트가 확정되면, 그 프로젝트의 고객사를 쓴다
-            result["client_id"] = masters["project_by_id"][project_id]["client_id"]
+        if master_project["client_id"] != client_id:
+            # 계열사로 적었지만 SK(주) 프로젝트에서 찾은 경우: 고객사를 프로젝트에 맞춘다
+            result["client_id"] = master_project["client_id"]
             result["via"]["client"] = "project"
-            client["issues"] = []
-    result["issues"] = client["issues"] + result["issues"]
     return result

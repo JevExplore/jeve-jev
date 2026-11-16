@@ -2,23 +2,21 @@
 
 정답은 이 파일에서만 읽는다. 파이프라인 판단에는 쓰지 않는다.
 
-    python3 -m jev_loop.evaluation.run_sample tech
-    python3 -m jev_loop.evaluation.run_sample role en
+    python3 -m jev_loop.evaluate tech
+    python3 -m jev_loop.evaluate role en
 """
 import json
 import sys
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-from .. import prompts
-from ..data import find_row, read_json
-from ..jev_client import jev_client_from_env
-from ..project_row import load_resources, normalize_field_card
-from ..settings import OUTPUT_DIR, data_dir, load_env
+from . import prompts
+from .data import OUTPUT_DIR, PACKAGE_DIR, data_dir, find_row, load_env, read_json
+from .jev_client import jev_client_from_env
+from .project_row import load_resources, normalize_field_card
 
-SAMPLE_PATH = Path(__file__).resolve().parent / "sample370.json"
+SAMPLE_PATH = PACKAGE_DIR / "sample370.json"
 WORKER_COUNT = 8
 
 
@@ -76,7 +74,7 @@ def summarize(cards, gold):
 def main(arguments=None):
     arguments = arguments if arguments is not None else sys.argv[1:]
     if not arguments or arguments[0] not in ("tech", "role"):
-        sys.exit("사용법: python3 -m jev_loop.evaluation.run_sample tech|role [ko|en]")
+        sys.exit("사용법: python3 -m jev_loop.evaluate tech|role [ko|en]")
     field = arguments[0]
     prompts.set_language(arguments[1] if len(arguments) > 1 else "ko")
     load_env()

@@ -12,12 +12,11 @@ import sys
 import threading
 
 from . import prompts
-from .data import find_row
+from .data import find_row, load_env
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD
 from .jev_client import jev_client_from_env
 from .project_row import BRANCHES, CLIENT_PROJECT, load_resources, normalize_project_row
 from .prompts import UNSURE
-from .settings import load_env
 
 PATH_NAMES = {"loop": "루프", "piece_loop": "조각루프"}
 PRINT_LOCK = threading.Lock()
@@ -58,16 +57,15 @@ def format_issues(issues):
 
 
 def format_client_project(result):
-    lines = ["  [client_project] 고객사 {} ({}), 프로젝트 {} ({}), 프로그램 {}, 도메인 {}  (Jev {}회)".format(
-        result["client_id"], result["via"].get("client", "-"), result["project_id"],
-        result["via"].get("project", "-"), result["program_id"], result["domain_id"], result["calls"])]
+    lines = ["  [client_project] 고객사 {} ({}), 프로젝트 {}, 프로그램 {}, 도메인 {}{}  (Jev {}회)".format(
+        result["client_id"], result["via"].get("client", "-"), result["project_id"], result["program_id"],
+        result["domain_id"], ", 새 고객사 " + result["new_client"] if result["new_client"] else "", result["calls"])]
     for step in result["steps"]:
         if step["field"] == "client":
-            lines.append("    고객사 {} → {} {}".format(step["text"], step.get("path"),
-                                                   step.get("choice", "") or ""))
+            lines.append("    고객사 {} → {} {}".format(step["text"], step.get("path"), step.get("choice") or ""))
         else:
-            lines.append("    프로젝트 후보 {}개 ({}) → {} (p={})".format(
-                step.get("candidates"), step.get("scope"), step.get("choice"), step.get("prob")))
+            lines.append("    프로젝트 [{}] 후보 {}개 ({}) → {} (p={})".format(
+                step["client_id"], step["candidates"], step["scope"], step.get("choice"), step.get("prob")))
     lines.extend(format_issues(result["issues"]))
     return "\n".join(lines)
 

@@ -1,10 +1,14 @@
-"""원천 이력, master, 사전 읽기. 정답(normalized)은 여기서 읽지 않는다."""
+"""경로, .env, 원천 이력, master, 사전 읽기. 정답(normalized)은 여기서 읽지 않는다."""
 import json
+import os
 import re
+import shlex
 import unicodedata
 from pathlib import Path
 
-from .settings import data_dir
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPOSITORY_DIR = PACKAGE_DIR.parent
+OUTPUT_DIR = REPOSITORY_DIR / "output"
 
 # 칸마다 원천 키, master 파일, 지시문에 쓸 이름, 보기 설명 만드는 법
 FIELDS = {
@@ -27,6 +31,30 @@ BLANK_VALUES = ("", "-", "없음", "N/A")
 PERIOD_PATTERN = re.compile(r"\s*(\d{8})\s*-\s*(\d{8})\s*")
 
 
+def load_env(*paths):
+    """.env의 KEY=VALUE를 환경변수로 읽는다. 이미 있는 값은 덮지 않는다.
+
+    경로를 주지 않으면 저장소의 .env, 그다음 저장소 바로 위 폴더의 .env 순서로 읽는다.
+    """
+    for path in paths or (REPOSITORY_DIR / ".env", REPOSITORY_DIR.parent / ".env"):
+        path = Path(path)
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, separator, value = line.removeprefix("export ").partition("=")
+            if separator and key.strip().isidentifier():
+                os.environ.setdefault(key.strip(), " ".join(shlex.split(value, comments=True)))
+
+
+def data_dir():
+    """raw, master, dictionary, normalized가 들어 있는 폴더. JEVE_DATA_DIR이 없으면 저장소 바로 위 폴더."""
+    configured = os.getenv("JEVE_DATA_DIR", "").strip()
+    return Path(configured).expanduser() if configured else REPOSITORY_DIR.parent
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
@@ -46,11 +74,15 @@ def find_row(row_id, raw_dir=None):
     return rows[0], profile
 
 
+def master_path(name, master_dir=None):
+    return Path(master_dir or data_dir() / "master") / name
+
+
 def load_catalog(field, master_dir=None):
     """보기 라벨('S0041 Java') → (id, 설명, 이름)."""
     specification = FIELDS[field]
     catalog = {}
-    for item in read_json(Path(master_dir or data_dir() / "master") / specification["master"]):
+    for item in read_json(master_path(specification["master"], master_dir)):
         label = "{} {}".format(item["id"], item["name"])
         catalog[label] = (item["id"], specification["describe"](item), item["name"])
     return catalog
@@ -61,8 +93,8 @@ def lookup_key(text):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text).strip()).lower()
 
 
-def dictionary_path(field, dictionary_dir=None):
-    return Path(dictionary_dir or data_dir() / "dictionary") / (field + ".json")
+def dictionary_path(name, dictionary_dir=None):
+    return Path(dictionary_dir or data_dir() / "dictionary") / (name + ".json")
 
 
 def load_dictionary(path):
