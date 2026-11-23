@@ -55,11 +55,14 @@ def reasons(output):
 
 
 class SplitCleanPieces(unittest.TestCase):
-    def test_only_comma_space_and_slash_space_count_as_clean(self):
+    def test_only_comma_space_slash_space_and_semicolon_count_as_clean(self):
         self.assertEqual(split_clean_pieces("Java, Spring/ Oracle"), ["Java", "Spring", "Oracle"])
         self.assertEqual(split_clean_pieces("Vue.js / Python"), ["Vue.js", "Python"])
         self.assertEqual(split_clean_pieces("TypeScript"), ["TypeScript"])
-        for messy in ("CI/CD 운영", "Git/제안서 작성", "vue,js", "LINUX; git", "a\nb"):
+        self.assertEqual(split_clean_pieces("LINUX; git"), ["LINUX", "git"])
+        self.assertEqual(split_clean_pieces("WebLogic;HP-UX; 장애 분석"), ["WebLogic", "HP-UX", "장애 분석"])
+        self.assertEqual(split_clean_pieces("PL; 단위업무 개발 및 일정 관리"), ["PL", "단위업무 개발 및 일정 관리"])
+        for messy in ("CI/CD 운영", "Git/제안서 작성", "vue,js", "a\nb", "Java; CI/CD"):
             self.assertIsNone(split_clean_pieces(messy), messy)
 
 
@@ -118,7 +121,7 @@ class Pieces(unittest.TestCase):
 class Loop(unittest.TestCase):
     def test_messy_field_uses_first_mode_loop(self):
         jev = FakeJev(loop_answer("S0041 Java"), loop_answer("S0070 Oracle"), loop_answer(NO_MORE))
-        output = normalize_field("java;오라클", CATALOG, jev, DICTIONARY)
+        output = normalize_field("java/오라클", CATALOG, jev, DICTIONARY)
         self.assertEqual(ids(output["confirmed"]), ["S0041", "S0070"])
         self.assertEqual(set(jev.calls[0]["questions"]), {"next"})
         self.assertIn("가장 먼저 나오는 것", jev.calls[0]["questions"]["next"]["instructions"])
@@ -128,7 +131,7 @@ class Loop(unittest.TestCase):
     def test_unsure_switches_to_skip_mode_and_keeps_going(self):
         jev = FakeJev(loop_answer("S0041 Java"), loop_answer(UNSURE, 0.7, {"S0045 Spring": 0.2}),
                       loop_answer("S0070 Oracle"), loop_answer(NO_MORE))
-        output = normalize_field("java;스프링부투;오라클", CATALOG, jev, {})
+        output = normalize_field("java/스프링부투/오라클", CATALOG, jev, {})
         self.assertEqual(ids(output["confirmed"]), ["S0041", "S0070"])
         self.assertEqual(reasons(output), ["UNSURE"])
         self.assertIn("확실히 연결되는 것만", jev.calls[2]["questions"]["next"]["instructions"])
@@ -137,13 +140,13 @@ class Loop(unittest.TestCase):
 
     def test_not_listed_also_switches(self):
         jev = FakeJev(loop_answer(NOT_LISTED), loop_answer("S0041 Java"), loop_answer(NO_MORE))
-        output = normalize_field("Express;java", CATALOG, jev, {})
+        output = normalize_field("Express/java", CATALOG, jev, {})
         self.assertEqual(ids(output["confirmed"]), ["S0041"])
         self.assertEqual(reasons(output), ["NOT_LISTED"])
 
     def test_low_prob_pick_is_issue_but_stays_in_state_and_first_mode(self):
         jev = FakeJev(loop_answer("S0099 인프라 모니터링", 0.45), loop_answer(NO_MORE))
-        output = normalize_field("모니터링;", CATALOG, jev, {})
+        output = normalize_field("모니터링/", CATALOG, jev, {})
         self.assertEqual(output["confirmed"], [])
         self.assertEqual(reasons(output), ["LOW_PROB"])
         self.assertEqual(jev.calls[1]["state"]["이미_고른_기술"], ["인프라 모니터링"])
@@ -151,18 +154,18 @@ class Loop(unittest.TestCase):
 
     def test_low_no_more_is_end_low(self):
         jev = FakeJev(loop_answer("S0041 Java"), loop_answer(NO_MORE, 0.4, {"S0080 X": 0.2}))
-        output = normalize_field("java;WAS 튜닝", CATALOG, jev, {})
+        output = normalize_field("java/WAS 튜닝", CATALOG, jev, {})
         self.assertEqual(reasons(output), ["END_LOW"])
 
     def test_round_limit_counts_both_modes(self):
         jev = FakeJev(loop_answer(UNSURE, 0.6), loop_answer("S0041 Java"))
-        output = normalize_field("a;b;c", CATALOG, jev, {}, maximum_rounds=2)
+        output = normalize_field("a/b/c", CATALOG, jev, {}, maximum_rounds=2)
         self.assertEqual(reasons(output), ["UNSURE", "LIMIT"])
         self.assertEqual(output["calls"], 2)
 
     def test_invalid_choice_is_limit(self):
         jev = FakeJev(loop_answer("S0041 Java"), loop_answer("S0041 Java"))   # 이미 뺀 보기를 다시 고름
-        output = normalize_field("java;x", CATALOG, jev, {})
+        output = normalize_field("java/x", CATALOG, jev, {})
         self.assertEqual(reasons(output), ["LIMIT"])
 
 
