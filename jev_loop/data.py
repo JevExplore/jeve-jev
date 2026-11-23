@@ -1,4 +1,6 @@
 """경로, .env, 원천 이력, master, 사전 읽기. 정답(normalized)은 여기서 읽지 않는다."""
+import datetime
+import html
 import json
 import os
 import re
@@ -27,8 +29,12 @@ FIELDS = {
     },
 }
 
-BLANK_VALUES = ("", "-", "없음", "N/A")
+BLANK_VALUES = ("", "-", "없음", "N/A", "해당없음", "해당 없음", "해당사항 없음")
 PERIOD_PATTERN = re.compile(r"\s*(\d{8})\s*-\s*(\d{8})\s*")
+DURATION_PATTERN = re.compile(r"\s*(\d+)\s*년\s*(\d+)\s*개월\s*")
+# 데이터 폴더 안의 하위 폴더 이름. skeleton은 raw/master, n_data는 n_raw/n_master/n_nor
+SUBDIRS = {"raw": ("raw", "n_raw"), "master": ("master", "n_master"), "dictionary": ("dictionary",),
+           "normalized": ("normalized", "n_nor"), "gold": ("gold",)}
 
 
 def load_env(*paths):
@@ -55,13 +61,23 @@ def data_dir():
     return Path(configured).expanduser() if configured else REPOSITORY_DIR.parent
 
 
+def subdir(kind):
+    """raw, master, dictionary, normalized, gold 폴더. skeleton 이름이 없으면 n_data 이름(n_raw 등)."""
+    names = SUBDIRS[kind]
+    return next((data_dir() / name for name in names if (data_dir() / name).exists()), data_dir() / names[0])
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def person_ids(raw_dir=None):
+    return sorted(path.stem for path in Path(raw_dir or subdir("raw")).glob("V*.json"))
+
+
 def find_profile(person_id, raw_dir=None):
     """V0001 → raw/V0001.json 프로필 전체."""
-    return read_json(Path(raw_dir or data_dir() / "raw") / (person_id + ".json"))
+    return read_json(Path(raw_dir or subdir("raw")) / (person_id + ".json"))
 
 
 def find_row(row_id, raw_dir=None):
@@ -75,7 +91,7 @@ def find_row(row_id, raw_dir=None):
 
 
 def master_path(name, master_dir=None):
-    return Path(master_dir or data_dir() / "master") / name
+    return Path(master_dir or subdir("master")) / name
 
 
 def load_catalog(field, master_dir=None):
@@ -94,7 +110,7 @@ def lookup_key(text):
 
 
 def dictionary_path(name, dictionary_dir=None):
-    return Path(dictionary_dir or data_dir() / "dictionary") / (name + ".json")
+    return Path(dictionary_dir or subdir("dictionary")) / (name + ".json")
 
 
 def load_dictionary(path):
@@ -119,3 +135,21 @@ def parse_period(text):
     if not match or match.group(1) > match.group(2):
         return None
     return match.group(1), match.group(2)
+
+
+def parse_duration(text):
+    """'1년 2개월' → 14. 날짜 없이 참여 길이만 적은 기간. 다른 꼴이면 None."""
+    match = DURATION_PATTERN.fullmatch(text) if isinstance(text, str) else None
+    return int(match.group(1)) * 12 + int(match.group(2)) if match else None
+
+
+def months_between(start, end):
+    """시작일부터 종료일까지 다 채운 개월 수 (YYYYMMDD 문자열). 개월 수로 적은 기간과 같은 셈법."""
+    first = datetime.date(int(start[:4]), int(start[4:6]), int(start[6:]))
+    last = datetime.date(int(end[:4]), int(end[4:6]), int(end[6:])) + datetime.timedelta(days=1)
+    return (last.year - first.year) * 12 + last.month - first.month - (last.day < first.day)
+
+
+def clean_text(raw):
+    """옛 시스템에서 깨진 HTML 문자 참조를 푼다 (C&#35 → C#)."""
+    return html.unescape(raw) if isinstance(raw, str) else raw

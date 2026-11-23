@@ -1,17 +1,19 @@
 """프로젝트 이력 한 건의 정규화와 User2 검토 정보.
 
-0. 공통 파싱 (코드): 기간 파싱, 입사 전 여부
+0. 공통 파싱 (코드): 기간 세 꼴(날짜 범위, 기준일 뒤 예정 종료, N년 M개월), 입사 전 여부
 1. 세 갈래를 병렬로 돌린다. 갈래끼리는 서로의 결과를 보지 않는다
-   - 고객사 → 프로젝트 (client_project.py)
+   - 고객사 → 프로젝트 (client_project.py). 고객사 빈칸, 개월 수 기간 경로 포함
    - 기술, 역할 (field_pipeline.py, 같은 흐름에 master와 사전만 다름)
-2. 마무리: 같은 사람의 프로젝트 중복 확인 (아직 하지 않음)
+2. 마무리: 승인된 행을 사람 단위 참여로 묶는다 (participation.py)
 """
+import datetime
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import PROMPT_VERSION, prompts
 from .client_project import load_client_project_masters, normalize_client_project
-from .data import FIELDS, dictionary_path, load_catalog, load_dictionary, parse_period
+from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, parse_duration, parse_period
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD, normalize_field
 from .prompts import CLIENT_PROJECT_PROMPT_VERSION
 
@@ -29,23 +31,38 @@ REASONS = {
     "NO_CANDIDATE": "고객사와 SK(주)에 프로젝트 후보가 없음",
     "PERIOD_FORMAT": "기간을 읽을 수 없음",
     "HIRE_DATE_UNKNOWN": "입사일이 없어 입사 전인지 알 수 없음",
+    "CLIENT_BLANK": "고객사 칸이 비어 있고 프로젝트도 확정하지 못함 (고객사는 프로젝트로 채움)",
+    "DURATION_ONLY": "기간이 개월 수뿐이고 프로젝트도 확정하지 못함 (입사 전 여부도 모름)",
 }
 
 # User2가 판단할 때 함께 보는 같은 이력의 다른 칸. Jev에는 보내지 않는다.
 CONTEXT_KEYS = ("project_name", "client", "domain", "period", "role", "tech", "achievement", "customer_coverage")
 
 
-def parse_common(row, profile):
+def as_of_date():
+    """예정 종료를 가르는 기준일 (JEVE_AS_OF, 없으면 오늘). YYYYMMDD."""
+    return os.getenv("JEVE_AS_OF", "").strip() or datetime.date.today().strftime("%Y%m%d")
+
+
+def parse_common(row, profile, as_of=None):
     """세 갈래가 함께 쓰는 구조 칸. 날짜는 YYYYMMDD 문자열이라 문자열로 비교한다.
 
-    기간이나 입사일을 못 읽으면 입사 전 여부는 정하지 않는다(None).
+    기간이나 입사일을 못 읽으면 입사 전 여부는 정하지 않는다(None). 개월 수만 적힌 기간은 날짜가 없어
+    입사 전 여부를 프로젝트를 찾은 뒤에 정한다.
     """
     period = parse_period(row.get("period"))
     joined = (profile or {}).get("ax_start_year")
+    common = {"period_start": None, "period_end": None, "is_before_joining": None,
+              "duration_months": None, "period_end_type": None}
     if period is None:
-        return {"period_start": None, "period_end": None, "is_before_joining": None}
-    is_before_joining = period[0] < joined if joined else None
-    return {"period_start": period[0], "period_end": period[1], "is_before_joining": is_before_joining}
+        common["duration_months"] = parse_duration(row.get("period"))
+        if common["duration_months"] is not None:
+            common["period_end_type"] = "recorded"
+        return common
+    common.update(period_start=period[0], period_end=period[1],
+                  is_before_joining=period[0] < joined if joined else None,
+                  period_end_type="planned" if period[1] > (as_of or as_of_date()) else "recorded")
+    return common
 
 
 def card_context(own_key, row=None, profile=None):
@@ -99,8 +116,8 @@ def normalize_field_card(field, row, profile, resources, ask_jev,
     specification = FIELDS[field]
     raw = row.get(specification["raw_key"])
     resource = resources[field]
-    result = normalize_field(raw, resource["catalog"], ask_jev, resource["dictionary"], specification["noun"],
-                             threshold, maximum_rounds)
+    result = normalize_field(clean_text(raw), resource["catalog"], ask_jev, resource["dictionary"],
+                             specification["noun"], threshold, maximum_rounds)
     return build_review_card(row["row_id"], field, raw, result, getattr(ask_jev, "served_model", None),
                              row, profile)
 
@@ -120,9 +137,9 @@ def normalize_client_project_branch(row, profile, common, resources, ask_jev, th
 
 
 def normalize_project_row(row, profile, resources, ask_jev, branches=BRANCHES, threshold=DEFAULT_THRESHOLD,
-                          maximum_rounds=DEFAULT_MAXIMUM_ROUNDS, use_achievement=True):
+                          maximum_rounds=DEFAULT_MAXIMUM_ROUNDS, use_achievement=True, as_of=None):
     """이력 한 건 → {row_id, common, branches: {client_project, tech, role}}."""
-    common = parse_common(row, profile)
+    common = parse_common(row, profile, as_of)
     with ThreadPoolExecutor(max_workers=len(branches)) as pool:
         futures = {}
         for branch in branches:
