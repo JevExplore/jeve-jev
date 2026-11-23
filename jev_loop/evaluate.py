@@ -1,9 +1,8 @@
-"""평가용: sample370.json의 이력을 한 칸 기준으로 돌리고 정답(normalized)과 대조한다.
+"""평가용. 정답은 이 파일에서만 읽는다. 파이프라인 판단에는 쓰지 않는다.
 
-정답은 이 파일에서만 읽는다. 파이프라인 판단에는 쓰지 않는다.
-
-    python3 -m jev_loop.evaluate tech
+    python3 -m jev_loop.evaluate tech                       # sample370.json을 한 칸 기준으로 돌리고 normalized와 대조
     python3 -m jev_loop.evaluate role en
+    python3 -m jev_loop.evaluate run output/X_rows.jsonl     # jev_loop.run 결과를 n_data 정답(gold/)과 대조
 """
 import json
 import sys
@@ -12,7 +11,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from . import prompts
-from .data import OUTPUT_DIR, PACKAGE_DIR, data_dir, find_row, load_env, read_json
+from .data import OUTPUT_DIR, PACKAGE_DIR, data_dir, find_profile, find_row, load_env, read_json, subdir
 from .jev_client import jev_client_from_env
 from .project_row import load_resources, normalize_field_card
 
@@ -71,10 +70,80 @@ def summarize(cards, gold):
     return "\n".join(lines)
 
 
+def read_jsonl(path):
+    with open(path, encoding="utf-8") as lines:
+        return [json.loads(line) for line in lines if line.strip()]
+
+
+def evaluate_run(rows_path, as_of="20261201"):
+    """jev_loop.run 결과(행, 참여)를 n_data 정답(gold_rows, gold_participation)과 대조한 글."""
+    from .run import row_types   # 유형은 원천 칸만 보고 붙인다
+    results = [result for result in read_jsonl(rows_path) if "error" not in result]
+    gold_rows = {row["row_id"]: row for row in read_jsonl(subdir("gold") / "gold_rows.jsonl")}
+    profiles = {}
+    contract, by_type, wrong = Counter(), defaultdict(Counter), Counter()
+    period = Counter()
+    for result in results:
+        gold, branch = gold_rows[result["row_id"]], result["branches"]["client_project"]
+        person_id = result["row_id"].split("-")[0]
+        profile = profiles.setdefault(person_id, find_profile(person_id))
+        row = next(item for item in profile["project"] if item["row_id"] == result["row_id"])
+        if branch["issues"]:
+            outcome = "카드"
+            candidates = {item["id"] for issue in branch["issues"] for item in issue.get("candidates", [])}
+            candidates |= {issue["picked"]["id"] for issue in branch["issues"] if issue.get("picked")}
+            if gold["project_id"] in candidates:
+                contract["카드 후보 안에 정답"] += 1
+        else:
+            right = all(branch[key] == gold[key] for key in ("project_id", "client_id", "pre_hire"))
+            outcome = "자동 맞음" if right else "자동 틀림"
+            if not right:
+                wrong[(row["client"], row["project_name"][:30], branch["project_id"], gold["project_id"])] += 1
+        contract[outcome] += 1
+        for kind in row_types(row, profile, as_of, {}):
+            if not kind.startswith("고객사 사전") and not kind.startswith("기술") and not kind.startswith("역할"):
+                by_type[kind][outcome] += 1
+        common = result["common"]
+        period["맞음" if (common["period_start"], common["period_end"], common["duration_months"],
+                         common["period_end_type"]) == (gold["period_start"], gold["period_end"],
+                                                        gold["duration_months"], gold["period_end_type"]) else "다름"] += 1
+    lines = ["[기간 파싱] {}".format(dict(period)),
+             "[계약 갈래] 행 {}: {}".format(len(results), dict(contract))]
+    lines += ["  {}: {}".format(kind, dict(count)) for kind, count in sorted(by_type.items())]
+    lines.append("  틀린 자동 확정 {}".format(wrong.most_common(8)))
+    for field in ("tech", "role"):
+        cards = [result["branches"][field] for result in results]
+        lines.append("[{} 갈래]".format(field))
+        lines.append(summarize(cards, {row_id: set(row[field + "_ids"]) for row_id, row in gold_rows.items()}))
+
+    participations_path = str(rows_path).replace("_rows.jsonl", "_participations.jsonl")
+    gold_groups = defaultdict(list)
+    for group in read_jsonl(subdir("gold") / "gold_participation.jsonl"):
+        gold_groups[group["person_id"]].append(group)
+    merge = Counter()
+    for person in read_jsonl(participations_path):
+        done = {result["row_id"] for result in results if result["row_id"].startswith(person["person_id"] + "-")}
+        made = {tuple(group["source_row_ids"]): group for group in person["participations"]}
+        for group in gold_groups[person["person_id"]]:
+            rows = tuple(group["source_row_ids"])
+            if not set(rows) <= done or set(rows) & set(person["pending_row_ids"]):
+                continue
+            merge["정답 참여 (행이 모두 승인)"] += 1
+            if rows in made:
+                merge["묶음 같음"] += 1
+                if made[rows]["project_id"] == group["project_id"]:
+                    merge["묶음과 프로젝트 같음"] += 1
+    lines.append("[참여 묶음] {}".format(dict(merge)))
+    return "\n".join(lines)
+
+
 def main(arguments=None):
     arguments = arguments if arguments is not None else sys.argv[1:]
+    if len(arguments) >= 2 and arguments[0] == "run":
+        print(evaluate_run(arguments[1], arguments[2] if len(arguments) > 2 else "20261201"))
+        return
     if not arguments or arguments[0] not in ("tech", "role"):
-        sys.exit("사용법: python3 -m jev_loop.evaluate tech|role [ko|en]")
+        sys.exit("사용법: python3 -m jev_loop.evaluate tech|role [ko|en] 또는 run output/X_rows.jsonl [기준일]")
     field = arguments[0]
     prompts.set_language(arguments[1] if len(arguments) > 1 else "ko")
     load_env()
