@@ -129,24 +129,33 @@ def is_blank(raw):
     return not isinstance(raw, str) or raw.strip() in BLANK_VALUES
 
 
+def to_date(text):
+    """YYYYMMDD 문자열 → date. 8자리 숫자가 아니거나 달력에 없는 날짜(20260231)면 None."""
+    if not isinstance(text, str) or not re.fullmatch(r"\d{8}", text):
+        return None
+    try:
+        return datetime.date(int(text[:4]), int(text[4:6]), int(text[6:]))
+    except ValueError:
+        return None
+
+
 def parse_period(text):
-    """'20250901 - 20260225' → ('20250901', '20260225'). 형식이 다르거나 시작이 끝보다 늦으면 None."""
+    """'20250901 - 20260225' → ('20250901', '20260225'). 형식이 다르거나, 달력에 없는 날짜거나, 시작이 끝보다 늦으면 None."""
     match = PERIOD_PATTERN.fullmatch(text) if isinstance(text, str) else None
-    if not match or match.group(1) > match.group(2):
+    if not match or match.group(1) > match.group(2) or not (to_date(match.group(1)) and to_date(match.group(2))):
         return None
     return match.group(1), match.group(2)
 
 
 def parse_duration(text):
-    """'1년 2개월' → 14. 날짜 없이 참여 길이만 적은 기간. 다른 꼴이면 None."""
+    """'1년 2개월' → 14. 날짜 없이 참여 길이만 적은 기간. 다른 꼴이거나 0개월이면 None."""
     match = DURATION_PATTERN.fullmatch(text) if isinstance(text, str) else None
-    return int(match.group(1)) * 12 + int(match.group(2)) if match else None
+    return (int(match.group(1)) * 12 + int(match.group(2)) if match else 0) or None
 
 
 def months_between(start, end):
     """시작일부터 종료일까지 다 채운 개월 수 (YYYYMMDD 문자열). 개월 수로 적은 기간과 같은 셈법."""
-    first = datetime.date(int(start[:4]), int(start[4:6]), int(start[6:]))
-    last = datetime.date(int(end[:4]), int(end[4:6]), int(end[6:])) + datetime.timedelta(days=1)
+    first, last = to_date(start), to_date(end) + datetime.timedelta(days=1)
     return (last.year - first.year) * 12 + last.month - first.month - (last.day < first.day)
 
 

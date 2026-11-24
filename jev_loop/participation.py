@@ -1,12 +1,12 @@
 """승인된 원천 행을 사람 단위 참여로 묶는다 (코드, Jev 없음).
 
 - 승인된 행: 세 갈래 모두 검토 항목이 없는 행. User2 대기 행은 묶지 않고 pending으로 따로 둔다
-- 같은 사람, 같은 project_id, 앞 종료일과 다음 시작일 간격이 GAP_DAYS 이하(겹쳐도 됨)면 한 참여
+- 같은 사람, 같은 project_id, 묶음의 가장 늦은 종료일과 다음 시작일 간격이 GAP_DAYS 이하(겹쳐도 됨)면 한 참여
 - 입사 전 행(project_id 없음)과 개월 수만 적힌 행(날짜 없음)은 묶지 않고 각각 한 참여
 - participation_id는 묶음에서 가장 이른 row_id, 원천 행은 segments로 남긴다. 역할과 기술은 구간 합집합
 - 승인이나 정정이 생기면 그 사람의 승인 행 전체로 다시 계산한다. 처리 순서와 관계없이 결과가 같다
 """
-import datetime
+from .data import to_date
 
 GAP_DAYS = 4
 
@@ -26,7 +26,6 @@ def segment(result):
 
 
 def gap_days(previous_end, next_start):
-    to_date = lambda text: datetime.date(int(text[:4]), int(text[4:6]), int(text[6:]))
     return (to_date(next_start) - to_date(previous_end)).days
 
 
@@ -42,7 +41,7 @@ def build_participations(row_results):
     for item in sorted(segments, key=lambda s: (s["period_start"] or "", s["row_id"])):
         mergeable = item["project_id"] and item["period_start"]
         last = open_group.get(item["project_id"]) if mergeable else None
-        if last and gap_days(last[-1]["period_end"], item["period_start"]) <= GAP_DAYS:
+        if last and gap_days(max(s["period_end"] for s in last), item["period_start"]) <= GAP_DAYS:   # 앞 행이 뒤 행을 품어도
             last.append(item)
             continue
         groups.append([item])
