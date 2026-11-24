@@ -87,8 +87,8 @@ def run_person(person_id, row_ids, resources, ask_jev, threshold, as_of):
     for row in rows:
         try:
             result = normalize_project_row(row, profile, resources, ask_jev, threshold=threshold, as_of=as_of)
-        except ValueError as error:
-            result = {"row_id": row["row_id"], "error": str(error)}
+        except Exception as error:   # 한 행이 실패해도 나머지 사람, 행은 계속 (오류는 행에 남김)
+            result = {"row_id": row["row_id"], "error": "{}: {}".format(type(error).__name__, error)}
         results.append(result)
     finished = [result for result in results if "error" not in result]
     participations, pending = build_participations(finished)
@@ -130,7 +130,10 @@ def main(arguments=None):
     parsed = parser.parse_args(arguments)
 
     load_env()
-    as_of = parsed.as_of or as_of_date()
+    try:
+        as_of = as_of_date(parsed.as_of)
+    except ValueError as error:
+        parser.error(str(error))
     resources = load_resources()
     ask_jev = quiet_dry_run if parsed.dry_run else jev_client_from_env()
     people = parsed.people or person_ids()
@@ -140,17 +143,21 @@ def main(arguments=None):
         print("대표 행 {}개 {}".format(sum(map(len, selected.values())), dict(counts)))
     name = parsed.name or time.strftime("run_%Y%m%d_%H%M")
 
-    started = time.perf_counter()
-    with ThreadPoolExecutor(parsed.workers) as pool:
-        outputs = list(pool.map(lambda item: run_person(item[0], item[1], resources, ask_jev, parsed.threshold, as_of),
-                                selected.items()))
-    results = [result for person_results, _ in outputs for result in person_results]
-    people_output = [person for _, person in outputs]
     OUTPUT_DIR.mkdir(exist_ok=True)
-    for suffix, items in (("rows", results), ("participations", people_output)):
-        path = OUTPUT_DIR / "{}_{}.jsonl".format(name, suffix)
-        path.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items), encoding="utf-8")
-    print("기준일 {}, 모델 {} → output/{}_rows.jsonl".format(as_of, getattr(ask_jev, "served_model", None), name))
+    results, people_output, started = [], [], time.perf_counter()
+    with ThreadPoolExecutor(parsed.workers) as pool, \
+            (OUTPUT_DIR / "{}_rows.jsonl".format(name)).open("w", encoding="utf-8") as rows_file, \
+            (OUTPUT_DIR / "{}_participations.jsonl".format(name)).open("w", encoding="utf-8") as people_file:
+        jobs = pool.map(lambda item: run_person(item[0], item[1], resources, ask_jev, parsed.threshold, as_of),
+                        selected.items())
+        for person_results, person in jobs:   # 사람이 끝나는 대로 이어 쓴다 (중간에 멈춰도 앞사람 결과는 남는다)
+            rows_file.writelines(json.dumps(item, ensure_ascii=False) + "\n" for item in person_results)
+            people_file.write(json.dumps(person, ensure_ascii=False) + "\n")
+            rows_file.flush(), people_file.flush()
+            results += person_results
+            people_output.append(person)
+    print("기준일 {}, 기준 확률 {}, 모델 {} → output/{}_rows.jsonl".format(
+        as_of, parsed.threshold, getattr(ask_jev, "served_model", None), name))
     print(summarize_run(results, people_output, time.perf_counter() - started))
 
 

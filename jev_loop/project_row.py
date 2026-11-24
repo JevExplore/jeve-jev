@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import PROMPT_VERSION, prompts
 from .client_project import load_client_project_masters, normalize_client_project
-from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, parse_duration, parse_period
+from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, parse_duration, parse_period, \
+    to_date
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD, normalize_field
 from .prompts import CLIENT_PROJECT_PROMPT_VERSION
 
@@ -39,9 +40,14 @@ REASONS = {
 CONTEXT_KEYS = ("project_name", "client", "domain", "period", "role", "tech", "achievement", "customer_coverage")
 
 
-def as_of_date():
-    """예정 종료를 가르는 기준일 (JEVE_AS_OF, 없으면 오늘). YYYYMMDD."""
-    return os.getenv("JEVE_AS_OF", "").strip() or datetime.date.today().strftime("%Y%m%d")
+def as_of_date(value=None):
+    """예정 종료를 가르는 기준일 YYYYMMDD (value, JEVE_AS_OF, 없으면 오늘). 날짜가 아니면 ValueError.
+
+    날짜를 문자열로 비교하므로 2026-12-01처럼 적으면 조용히 틀린다. 그래서 여기서 막는다."""
+    text = (value or os.getenv("JEVE_AS_OF", "")).strip() or datetime.date.today().strftime("%Y%m%d")
+    if to_date(text) is None:
+        raise ValueError("기준일은 YYYYMMDD 날짜여야 합니다: {!r}".format(text))
+    return text
 
 
 def parse_common(row, profile, as_of=None):
