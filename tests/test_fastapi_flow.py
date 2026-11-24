@@ -97,6 +97,24 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(updated["payload"]["source_row_ids"], [FIRST_ROW["row_id"], SECOND_ROW["row_id"]])
         self.assertEqual(updated["payload"]["role_ids"], ["R0001", "R0003"])
 
+    def test_augmented_row_uses_the_whole_alias_before_splitting(self):
+        self.submit(FIRST_ROW)
+        self.process()
+        alias = "단위업무 분석/설계자"
+        resources = {
+            **RESOURCES,
+            "role": {**RESOURCES["role"], "dictionary": {**RESOURCES["role"]["dictionary"], alias: "R0003"}},
+        }
+        summary = self.submit(FIRST_ROW, dict(SECOND_ROW, role=alias))
+        self.assertEqual(summary["changed_row_ids"], [SECOND_ROW["row_id"]])
+        self.assertEqual(summary["removed_row_ids"], [])
+        self.assertTrue(process_next(self.db, resources, ask_jev, "20261201"))
+        row = self.client.get("/normalization/rows/V9999-002").json()
+        role = row["result"]["branches"]["role"]
+        self.assertEqual([item["id"] for item in role["confirmed"]], ["R0003"])
+        self.assertEqual(role["trace"]["calls"], 0)
+        self.assertEqual(self.participations()[0]["source_row_ids"], [FIRST_ROW["row_id"], SECOND_ROW["row_id"]])
+
     def test_requested_correction_stays_pending_until_author_saves(self):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
         self.process()

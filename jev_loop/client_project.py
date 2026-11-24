@@ -18,9 +18,7 @@ from difflib import SequenceMatcher
 
 from .data import is_blank, lookup_key, master_path, months_between, read_json, to_date
 from .field_pipeline import DEFAULT_THRESHOLD, make_issue, master_criteria, read_choice
-from .prompts import (CLIENT_INSTRUCTIONS, CLIENT_NOT_LISTED, CLIENT_UNSURE, NOT_LISTED, PROJECT_INSTRUCTIONS,
-                      PROJECT_INSTRUCTIONS_ALL_CLIENTS, PROJECT_INSTRUCTIONS_BY_LENGTH, PROJECT_NOT_LISTED,
-                      PROJECT_UNSURE, UNSURE)
+from .prompts import NOT_LISTED, UNSURE, client_project_text
 
 ALL_CLIENTS = "all"   # 고객사 칸이 빈 행은 모든 고객사의 프로젝트에서 찾는다
 
@@ -80,10 +78,10 @@ def resolve_client(raw_client, row, ask_jev, masters, client_dictionary, thresho
         output["step"]["path"] = "dict"
         return output
     criteria = master_criteria(catalog)
-    criteria[NOT_LISTED] = CLIENT_NOT_LISTED
-    criteria[UNSURE] = CLIENT_UNSURE
+    criteria[NOT_LISTED] = client_project_text("client_not_listed")
+    criteria[UNSURE] = client_project_text("client_unsure")
     state = {"고객사": raw_client, "프로젝트명": row.get("project_name"), "도메인": row.get("domain")}
-    question = {"type": "choice", "instructions": CLIENT_INSTRUCTIONS, "criteria": criteria}
+    question = {"type": "choice", "instructions": client_project_text("client"), "criteria": criteria}
     answer = ask_jev(state, {"client": question})["client"]
     output["calls"] = 1
     choice, probability = read_choice(answer, criteria)
@@ -134,14 +132,13 @@ def ask_project(row, options, ask_jev, use_achievement, masters, tier_client, by
                           if every_client else "") + "기간 {}~{}".format(p["start_date"], p["end_date"])
     catalog = {"{} {}".format(p["id"], p["name"]): (p["id"], describe(p), p["name"]) for p in options}
     criteria = master_criteria(catalog)
-    criteria[NOT_LISTED] = PROJECT_NOT_LISTED
-    criteria[UNSURE] = PROJECT_UNSURE
+    criteria[NOT_LISTED] = client_project_text("project_not_listed")
+    criteria[UNSURE] = client_project_text("project_unsure")
     state = {"프로젝트명": row.get("project_name"), "고객사": row.get("client"),
              "도메인": row.get("domain"), "기간": row.get("period")}
     if use_achievement:
         state["주요성과"] = row.get("achievement")
-    instructions = (PROJECT_INSTRUCTIONS_ALL_CLIENTS if every_client
-                    else PROJECT_INSTRUCTIONS_BY_LENGTH if by_length else PROJECT_INSTRUCTIONS)
+    instructions = client_project_text("project_all_clients" if every_client else "project_by_length" if by_length else "project")
     question = {"type": "choice", "instructions": instructions, "criteria": criteria}
     answer = ask_jev(state, {"project": question})["project"]
     return catalog, answer, read_choice(answer, criteria)

@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
+from jev_loop import prompts
 from jev_loop.data import load_env
 from jev_loop.jev_client import jev_client_from_env
 from jev_loop.participation import is_approved
@@ -139,6 +140,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Jev 호출 없이 정규화")
     modes.add_argument("--sqs", action="store_true", help="SQS에서 S3 원천 변경을 받아 작업 등록")
+    parser.add_argument("--lang", choices=("en", "ko"), default="en", help="Jev 지시문 언어")
     parser.add_argument("--once", action="store_true", help="현재 작업을 처리하고 종료 (SQS는 1회 조회)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
@@ -155,6 +157,8 @@ def main():
     if args.sqs:
         run_sqs(db, once=args.once)
     else:
+        prompts.set_language(args.lang)
+        LOGGER.info("Jev 프롬프트 %s / %s", prompts.field_version(), prompts.client_project_version())
         run_normalizer(db, dry_run=mode == "demo", once=args.once)
 
 

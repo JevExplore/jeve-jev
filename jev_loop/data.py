@@ -32,9 +32,9 @@ FIELDS = {
 BLANK_VALUES = ("", "-", "없음", "N/A", "해당없음", "해당 없음", "해당사항 없음")
 PERIOD_PATTERN = re.compile(r"\s*(\d{8})\s*-\s*(\d{8})\s*")
 DURATION_PATTERN = re.compile(r"\s*(\d+)\s*년\s*(\d+)\s*개월\s*")
-# 데이터 폴더 안의 하위 폴더 이름. skeleton은 raw/master, n_data는 n_raw/n_master/n_nor
+# 데이터 폴더 안의 하위 폴더 이름. skeleton은 raw/master, n_data는 n_raw/n_master/n_nor, 채점 정답은 after/gold
 SUBDIRS = {"raw": ("raw", "n_raw"), "master": ("master", "n_master"), "dictionary": ("dictionary",),
-           "normalized": ("normalized", "n_nor"), "gold": ("gold",)}
+           "normalized": ("normalized", "n_nor"), "gold": ("gold", "after/gold")}
 
 
 def load_env(*paths):
@@ -56,9 +56,16 @@ def load_env(*paths):
 
 
 def data_dir():
-    """raw, master, dictionary, normalized가 들어 있는 폴더. JEVE_DATA_DIR이 없으면 저장소 바로 위 폴더."""
+    """raw, master, dictionary, normalized가 들어 있는 폴더.
+
+    JEVE_DATA_DIR이 없으면 저장소 옆 n_data(고도화 데이터), 그것도 없으면 저장소 바로 위 폴더.
+    고도화 이전 skeleton으로 돌리려면 JEVE_DATA_DIR을 그 폴더(JevE/before 등)로 준다.
+    """
     configured = os.getenv("JEVE_DATA_DIR", "").strip()
-    return Path(configured).expanduser() if configured else REPOSITORY_DIR.parent
+    if configured:
+        return Path(configured).expanduser()
+    n_data = REPOSITORY_DIR.parent / "n_data"
+    return n_data if n_data.exists() else REPOSITORY_DIR.parent
 
 
 def subdir(kind):

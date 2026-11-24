@@ -5,4 +5,4 @@ master와 사전만 바꿔 끼운다. 고객사→프로젝트 갈래는 고객�
 프로젝트 후보를 좁혀 판정한다.
 """
 
-PROMPT_VERSION = "v2.1"
+PROMPT_VERSION = "v2.2"   # 기술, 역할 지시문 판 (prompts.field_version: 영어 v2.2, 한국어 v2.1)
