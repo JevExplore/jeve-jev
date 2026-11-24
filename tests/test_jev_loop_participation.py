@@ -1,8 +1,9 @@
 """승인된 행을 사람 단위 참여로 묶는 단계와 데이터 헬퍼 테스트."""
 import unittest
 
-from jev_loop.data import clean_text, months_between, parse_duration
+from jev_loop.data import clean_text, months_between, parse_duration, parse_period
 from jev_loop.participation import build_participations
+from jev_loop.project_row import as_of_date
 
 
 def result(row_id, project_id, start, end, tech=(), role=("R1",), issues=False, months=None):
@@ -32,12 +33,29 @@ class Merge(unittest.TestCase):
         self.assertEqual([g["source_row_ids"] for g in groups], [["V1-001"], ["V1-003"], ["V1-004"]])
         self.assertEqual(groups[2]["duration_months"], 6)
 
+    def test_row_inside_earlier_row_does_not_cut_the_gap(self):
+        groups, _ = build_participations([
+            result("V1-001", "P1", "20240101", "20240131"), result("V1-002", "P1", "20240105", "20240110"),
+            result("V1-003", "P1", "20240204", "20240210")])      # 1월 31일에서 4일 뒤
+        self.assertEqual([g["source_row_ids"] for g in groups], [["V1-001", "V1-002", "V1-003"]])
+
 
 class Helpers(unittest.TestCase):
     def test_duration_months_and_text(self):
         self.assertEqual((parse_duration("1년 2개월"), parse_duration("0년 3개월"), parse_duration("2025")), (14, 3, None))
         self.assertEqual((months_between("20050401", "20050630"), months_between("20240101", "20241231")), (3, 12))
         self.assertEqual(clean_text("IIS, C&#35, MS-SQL"), "IIS, C#, MS-SQL")
+
+    def test_impossible_dates_and_zero_months_are_not_read(self):
+        self.assertEqual((parse_period("20260231 - 20260301"), parse_period("20260201 - 20260301")),
+                         (None, ("20260201", "20260301")))
+        self.assertIsNone(parse_duration("0년 0개월"))
+
+    def test_as_of_must_be_a_date(self):
+        self.assertEqual(as_of_date("20261201"), "20261201")
+        for bad in ("2026-12-01", "20261301", "2026121"):
+            with self.assertRaises(ValueError):
+                as_of_date(bad)
 
 
 if __name__ == "__main__":
