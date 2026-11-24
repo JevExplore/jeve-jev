@@ -130,8 +130,8 @@ python3 -m jev_loop.run --people V0001 --dry-run  # Jev 없이 흐름만
 python3 -m jev_loop.run --as-of 20261201 --threshold 0.8 --name t080   # 기준 확률만 바꿔 비교
 python3 -m jev_loop.evaluate run output/X_rows.jsonl   # run 결과를 n_data 정답(after/gold/)과 대조
 python3 -m jev_loop.evaluate tech                 # skeleton 표본 370건 평가
-python3 -m jev_loop.growth --as-of 20261201 --name growth_2022             # 사전 누적 실험 (초기 구축, 운영 중 학습)
-python3 -m jev_loop.growth --as-of 20261201 --name growth_2022 --learn-only  # 초기 구축 없이 운영 중 학습만
+python3 -m jev_loop.growth --as-of 20261201 --name growth_2022 --base-dict ../before/dictionary   # 사전 누적 실험 (팀 사전 0.3.1에서 시작)
+python3 -m jev_loop.growth --as-of 20261201 --name growth_2022 --base-dict ../before/dictionary --learn-only  # 초기 구축 없이 운영 중 학습만
 python3 -m unittest discover -s tests             # 테스트 (Jev 호출 없음)
 ```
 
@@ -273,6 +273,16 @@ n_data의 정답, 프로젝트명, 고객사 칸, 기간은 그대로이고 원�
 ## 사전 누적: 초기 구축과 운영 중 등록
 
 현업도 도입 때 초기 사전을 만드는 데 시간을 쓴다(멘토 의견). 그래서 **과거 이력으로 초기 사전을 먼저 만들고, 운영하면서 확실한 표기를 계속 등록하는 흐름**으로 간다. 그러면 운영할수록 Jev 호출과 User2 검토가 줄어든다. 확정 기준은 그대로 0.85다.
+
+### 사전 판
+
+| 사전 | 폴더 | 표기 수 | 쓰는 곳 |
+|---|---|---|---|
+| 0.3.1 팀 공용 사전 | `JevE/before/dictionary` | 781 | 사전 누적 실험의 시작 사전 (`--base-dict`) |
+| **0.4.0 메인 사전** | `n_data/dictionary` | 953 (+172, 초기 구축) | **정규화 파이프라인 입력** |
+| 0.4.1 정규화 완료 사전 | `n_data/nor_dict` | 972 (+191, 초기 구축과 운영) | Text2Cypher 질의 정규화 |
+
+더한 표기는 사전 파일의 `added`에 출처(Jev 0.95 이상, User2 같은 답 두 번, 자주 나온 표기 정리)와 처음 등록된 row_id로 적혀 있다. User2 경로는 실험에서 정답 파일로 흉내 낸 것이라, 실제 User2 흐름이 생기면 바꾼다. 사전은 n_data 생성기(`n_data/scripts/build.py`, 등록 목록 `scripts/learned/`)가 만든다.
 
 ### 사전에 넣는 규칙
 
