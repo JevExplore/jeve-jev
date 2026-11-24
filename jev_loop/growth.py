@@ -18,6 +18,7 @@ User2 답은 같은 표기에 같은 답이 두 번 나와야 등록한다 (팀�
 """
 import argparse
 import json
+import os
 import re
 import time
 from collections import Counter, defaultdict
@@ -298,9 +299,12 @@ def main(arguments=None):
     parser.add_argument("--learn-only", action="store_true", help="이미 돌린 --name 결과에 team_growth만 더한다")
     parser.add_argument("--lang", choices=("en", "ko"), default="en", help="지시문 언어 (en: v2.2와 cp4, ko: 이전 v2.1과 cp3)")
     parser.add_argument("--baselines", action="store_true", help="비교용 기준선(팀 사전만, 초기 사전 고정)도 돌린다")
+    parser.add_argument("--base-dict", help="시작 사전 폴더 (기본: 데이터의 dictionary). 실험 재현은 팀 사전 0.3.1: ../before/dictionary")
     parser.add_argument("--workers-early", type=int, default=12, help="초기 적재 병렬 수 (사람 단위)")
     parsed = parser.parse_args(arguments)
     load_env()
+    if parsed.base_dict:
+        os.environ["JEVE_DICTIONARY_DIR"] = parsed.base_dict
     prompts.set_language(parsed.lang)
     as_of = as_of_date(parsed.as_of)
     ask_jev = jev_client_from_env()
