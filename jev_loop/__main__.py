@@ -102,7 +102,7 @@ def main(arguments=None):
     parser.add_argument("--max-rounds", type=int, default=DEFAULT_MAXIMUM_ROUNDS)
     parser.add_argument("--no-dictionary", action="store_true", help="사전을 쓰지 않는다")
     parser.add_argument("--no-achievement", action="store_true", help="프로젝트 판단 state에서 주요성과를 뺀다")
-    parser.add_argument("--lang", choices=prompts.LANGUAGES, default="ko", help="기술, 역할 지시문 언어")
+    parser.add_argument("--lang", choices=prompts.LANGUAGES, default="en", help="지시문 언어 (en 기본, ko는 이전 판)")
     parser.add_argument("--dry-run", action="store_true", help="Jev를 부르지 않고 보낼 요청만 출력 (답은 판단 불가)")
     parser.add_argument("--json", action="store_true", help="결과를 JSON으로 출력")
     parsed = parser.parse_args(arguments)
