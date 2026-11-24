@@ -16,7 +16,6 @@ from .client_project import load_client_project_masters, normalize_client_projec
 from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, parse_duration, parse_period, \
     to_date
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD, normalize_field
-from .prompts import CLIENT_PROJECT_PROMPT_VERSION
 
 CLIENT_PROJECT = "client_project"
 BRANCHES = (CLIENT_PROJECT, "tech", "role")
@@ -97,7 +96,7 @@ def build_review_card(row_id, field, raw, result, model=None, row=None, profile=
         "issues": with_reason_text(result["issues"]),
         "dropped": result["dropped"],
         "is_review_needed": bool(result["issues"]),
-        "trace": {"model": model, "prompt_version": PROMPT_VERSION + "-" + prompts.language,
+        "trace": {"model": model, "prompt_version": prompts.field_version(),
                   "calls": result["calls"], "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                   "steps": result["steps"]},
     }
@@ -138,7 +137,7 @@ def normalize_client_project_branch(row, profile, common, resources, ask_jev, th
     return dict(result, issues=issues, is_review_needed=bool(issues),
                 context=card_context(("client", "project_name"), row, profile) if issues else {},
                 trace={"model": getattr(ask_jev, "served_model", None),
-                       "prompt_version": CLIENT_PROJECT_PROMPT_VERSION,
+                       "prompt_version": prompts.client_project_version(),
                        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
 
 

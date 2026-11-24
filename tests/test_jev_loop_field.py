@@ -128,7 +128,7 @@ class Loop(unittest.TestCase):
         output = normalize_field("java/오라클", CATALOG, jev, DICTIONARY)
         self.assertEqual(ids(output["confirmed"]), ["S0041", "S0070"])
         self.assertEqual(set(jev.calls[0]["questions"]), {"next"})
-        self.assertIn("가장 먼저 나오는 것", jev.calls[0]["questions"]["next"]["instructions"])
+        self.assertIn("find the first", jev.calls[0]["questions"]["next"]["instructions"])
         self.assertEqual(jev.calls[1]["state"]["이미_고른_기술"], ["Java"])
         self.assertEqual(output["issues"], [])
 
@@ -138,7 +138,7 @@ class Loop(unittest.TestCase):
         output = normalize_field("java/스프링부투/오라클", CATALOG, jev, {})
         self.assertEqual(ids(output["confirmed"]), ["S0041", "S0070"])
         self.assertEqual(reasons(output), ["UNSURE"])
-        self.assertIn("확실히 연결되는 것만", jev.calls[2]["questions"]["next"]["instructions"])
+        self.assertIn("clearly match one option", jev.calls[2]["questions"]["next"]["instructions"])
         self.assertNotIn(UNSURE, jev.calls[2]["questions"]["next"]["criteria"])
         self.assertNotIn(NOT_LISTED, jev.calls[2]["questions"]["next"]["criteria"])
 
@@ -209,7 +209,7 @@ class ReviewCard(unittest.TestCase):
         self.assertTrue(card["is_review_needed"])
         self.assertEqual(card["issues"][0]["reason_text"], REASONS["UNSURE"])
         self.assertEqual(card["trace"]["model"], "jev-1.14.0")
-        self.assertEqual(card["trace"]["prompt_version"], "v2.1-ko")
+        self.assertEqual(card["trace"]["prompt_version"], prompts.field_version())
 
     def test_context_has_other_columns_and_job_profile_but_not_the_field_itself(self):
         row = {"row_id": "V1-001", "project_name": "네트워크 운용", "client": "SKT", "domain": "통신",
