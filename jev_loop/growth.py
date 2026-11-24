@@ -7,8 +7,9 @@
    - Jev가 0.95 이상으로 고른 조각과 고객사 표기
    - User2가 카드에 답한 표기 (조각, 칸 전체, 고객사)
    - 3번 이상 나온 표기를 사람이 미리 정리한 것 (비슷한 표기, 대소문자와 줄임말 등)
-3. 운영 (cutoff 다음 해부터 시작한 행): 행을 종료일 순으로 하나씩 처리하고 세 경우를 비교한다
-   - team: 팀 사전만 / initial: 초기 사전 고정 / growth: 초기 사전 + 운영 중 등록(Jev 0.95 이상, User2 답)
+3. 운영 (cutoff 다음 해부터 시작한 행): 행을 종료일 순으로 하나씩 처리한다
+   - growth: 초기 사전 + 운영 중 등록(Jev 0.95 이상, User2 답). 채택한 파이프라인이라 기본은 이것만 돌린다
+   - --baselines: 비교용 team(팀 사전만), initial(초기 사전 고정)도 돌린다
    - team_growth (--learn-only): 초기 구축 없이 팀 사전에서 시작해 운영 중 등록만 한다
 
 확정 기준은 그대로 0.85다. 사전 표기 하나는 코드 하나에만 간다. 서로 다른 코드로 등록되려는 표기는 빼고 다시 넣지 않는다.
@@ -23,6 +24,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from .data import OUTPUT_DIR, find_profile, load_env, lookup_key, parse_period, person_ids, subdir
+from . import prompts
 from .jev_client import jev_client_from_env
 from .project_row import BRANCHES, as_of_date, load_resources, normalize_project_row
 
@@ -294,8 +296,12 @@ def main(arguments=None):
     parser.add_argument("--name", default="growth")
     parser.add_argument("--limit", type=int, help="시험용: 각 구간 앞에서 이만큼만")
     parser.add_argument("--learn-only", action="store_true", help="이미 돌린 --name 결과에 team_growth만 더한다")
+    parser.add_argument("--lang", choices=("en", "ko"), default="en", help="지시문 언어 (en: v2.2와 cp4, ko: 이전 v2.1과 cp3)")
+    parser.add_argument("--baselines", action="store_true", help="비교용 기준선(팀 사전만, 초기 사전 고정)도 돌린다")
+    parser.add_argument("--workers-early", type=int, default=12, help="초기 적재 병렬 수 (사람 단위)")
     parsed = parser.parse_args(arguments)
     load_env()
+    prompts.set_language(parsed.lang)
     as_of = as_of_date(parsed.as_of)
     ask_jev = jev_client_from_env()
     gold = read_gold()
@@ -311,7 +317,7 @@ def main(arguments=None):
     # 1. 초기 적재: 사람마다, 팀 사전만
     started = time.perf_counter()
     team = load_resources()
-    phase1 = run_by_person(early, team, ask_jev, as_of, parsed.workers)
+    phase1 = run_by_person(early, team, ask_jev, as_of, parsed.workers_early)
     phase1_ok = [result for result in phase1 if "error" not in result]
     write_jsonl(out_dir / "phase1_rows.jsonl", phase1)
     phase1_metrics = [row_metrics(result, gold[result["row_id"]]) for result in phase1_ok]
@@ -333,21 +339,22 @@ def main(arguments=None):
 
     # 3. 운영: 종료일 순
     results = {}
-    started = time.perf_counter()
-    results["team"] = run_static(late, load_resources(), ask_jev, as_of, parsed.workers)
-    print("운영 team {:.0f}초".format(time.perf_counter() - started), flush=True)
-    fixed = load_resources()
-    for kind, values in snapshot.items():
-        target = fixed["client_project" if kind == "client" else kind]["dictionary"]
-        target.clear(); target.update(values)
-    started = time.perf_counter()
-    results["initial"] = run_static(late, fixed, ask_jev, as_of, parsed.workers)
-    print("운영 initial {:.0f}초".format(time.perf_counter() - started), flush=True)
+    if parsed.baselines:      # 비교용 기준선 (팀 사전만, 초기 사전 고정). 채택 파이프라인만 볼 때는 돌리지 않는다
+        started = time.perf_counter()
+        results["team"] = run_static(late, load_resources(), ask_jev, as_of, parsed.workers)
+        print("운영 team {:.0f}초".format(time.perf_counter() - started), flush=True)
+        fixed = load_resources()
+        for kind, values in snapshot.items():
+            target = fixed["client_project" if kind == "client" else kind]["dictionary"]
+            target.clear(); target.update(values)
+        started = time.perf_counter()
+        results["initial"] = run_static(late, fixed, ask_jev, as_of, parsed.workers)
+        print("운영 initial {:.0f}초".format(time.perf_counter() - started), flush=True)
 
     growth, sizes = run_growth(late, initial, dictionaries, gold, ask_jev, as_of, "growth")
     results["growth"] = growth
 
-    summary = {"cutoff": parsed.cutoff, "as_of": as_of, "threshold": THRESHOLD, "register": REGISTER, "curate_min": CURATE_MIN,
+    summary = {"cutoff": parsed.cutoff, "as_of": as_of, "prompts": [prompts.field_version(), prompts.client_project_version()], "threshold": THRESHOLD, "register": REGISTER, "curate_min": CURATE_MIN,
                "model": getattr(ask_jev, "served_model", None), "early_rows": len(early), "late_rows": len(late),
                "phase1": {"rows": len(phase1_metrics), "calls": sum(m["calls"] for m in phase1_metrics),
                           "auto": sum(m["auto"] for m in phase1_metrics), "cards": sum(m["card_total"] for m in phase1_metrics),
