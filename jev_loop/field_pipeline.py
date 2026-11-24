@@ -1,7 +1,7 @@
 """기술, 역할 칸 하나의 정규화. 두 칸은 같은 흐름이고 master와 사전만 다르다.
 
 1. 빈칸이면 끝 (Jev 호출 없음)
-2. 구분자가 ", "와 "/ "뿐이면 조각으로 자른다
+2. 구분자가 ", ", "/ ", ";"뿐이면 조각으로 자른다
    - 조각이 사전과 완전히 같으면 확정
    - 아니면 J1: 조각 하나로 보기 고르기와 개수 질문을 한 요청으로. 개수가 "여러 개"면 그 조각만 루프로
 3. 아니면 원문 전체를 루프로
@@ -17,17 +17,18 @@ from .data import is_blank, lookup_key
 from .prompts import (COUNT_LABELS, COUNT_SEVERAL, NO_MORE, NOT_APPLICABLE, NOT_LISTED, TERMINAL_LABELS, UNSURE,
                       prompt_text)
 
-DEFAULT_THRESHOLD = 0.8
+DEFAULT_THRESHOLD = 0.85   # 팀 기준 (CLAUDE.md). 0.8 결과는 README 비교 절
 DEFAULT_MAXIMUM_ROUNDS = 10
 CANDIDATE_COUNT = 5
 
-# 구분자로 보는 것은 ", "와 "/ "뿐이다. 붙은 "/"나 ","는 이름의 일부일 수 있어 자르지 않는다 (CI/CD, UI/UX).
-MESSY_SEPARATOR = re.compile(r";|\n|/(?! )|,(?! )")
-CLEAN_SEPARATOR = re.compile(r", |/ ")
+# 구분자로 보는 것은 ", ", "/ ", ";"(뒤 띄어쓰기와 관계없이)다. 붙은 "/"나 ","는 이름의 일부일 수 있어 자르지 않는다
+# (CI/CD, UI/UX). ";"는 기술, 역할 이름에 들어가지 않아 붙어 있어도 자른다.
+MESSY_SEPARATOR = re.compile(r"\n|/(?! )|,(?! )")
+CLEAN_SEPARATOR = re.compile(r", |/ |;")
 
 
 def split_clean_pieces(raw):
-    """구분자가 ", "와 "/ "뿐이면 조각 목록, 아니면 None."""
+    """구분자가 ", ", "/ ", ";"뿐이면 조각 목록, 아니면 None."""
     if MESSY_SEPARATOR.search(raw):
         return None
     pieces = [piece.strip() for piece in CLEAN_SEPARATOR.split(raw)]

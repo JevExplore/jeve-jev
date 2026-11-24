@@ -63,7 +63,7 @@ def _load_raws(ids):
     return raws
 
 
-@unittest.skipUnless(DATA_DIR.exists(), "공용 폴더 데이터가 없음")
+@unittest.skipUnless(RAW_DIR.exists(), "공용 폴더 데이터가 없음 (skeleton 꼴 raw/)")
 class JudgeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -143,7 +143,7 @@ class HesitantJudge(FakeJudge):
         return super().ask(state, questions)
 
 
-@unittest.skipUnless(DATA_DIR.exists(), "공용 폴더 데이터가 없음")
+@unittest.skipUnless(RAW_DIR.exists(), "공용 폴더 데이터가 없음 (skeleton 꼴 raw/)")
 class RecheckTest(unittest.TestCase):
     def test_middle_band_is_rechecked_with_context(self):
         master = Master(MASTER_DIR)
@@ -190,7 +190,7 @@ class BatchSizeTest(unittest.TestCase):
         self.assertEqual([list(b) for b in batches], [["q0"], ["q1"]])
 
 
-@unittest.skipUnless(DATA_DIR.exists(), "공용 폴더 데이터가 없음")
+@unittest.skipUnless(RAW_DIR.exists(), "공용 폴더 데이터가 없음 (skeleton 꼴 raw/)")
 class BatchTest(unittest.TestCase):
     def test_batches_respect_size_limit(self):
         builder = QuestionBuilder(Master(MASTER_DIR))

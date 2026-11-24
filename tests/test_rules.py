@@ -13,7 +13,7 @@ from normalizer.stages.held_tech import build_held_tech, proficiency
 from normalizer.stages.preprocess import is_pre_hire, parse_period, preprocess_person, split_role, split_tech
 from normalizer.stages.project import link_project
 
-HAS_DATA = DATA_DIR.exists()
+HAS_DATA = RAW_DIR.exists()   # n_data(n_raw/)는 normalizer가 읽지 않는다
 
 
 def load(path):

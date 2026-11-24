@@ -6,7 +6,7 @@ from jev_loop.__main__ import format_project_row
 from jev_loop.evaluate import summarize
 from jev_loop.project_row import normalize_project_row, parse_common
 from jev_loop.prompts import NO_MORE
-from jev_loop.data import data_dir
+from jev_loop.data import subdir
 from tests.test_jev_loop_client_project import MASTERS
 
 TECH_CATALOG = {"S0041 Java": ("S0041", "언어", "Java"), "S0070 Oracle": ("S0070", "DB", "Oracle")}
@@ -45,7 +45,16 @@ class Common(unittest.TestCase):
         self.assertFalse(parse_common(ROW, PROFILE)["is_before_joining"])
         self.assertTrue(parse_common(ROW, {"ax_start_year": "20250101"})["is_before_joining"])
         self.assertEqual(parse_common({"period": "-"}, PROFILE),
-                         {"period_start": None, "period_end": None, "is_before_joining": None})
+                         {"period_start": None, "period_end": None, "is_before_joining": None,
+                          "duration_months": None, "period_end_type": None})
+
+    def test_three_period_forms(self):
+        planned = parse_common({"period": "20260701 - 20270226"}, PROFILE, as_of="20261201")
+        self.assertEqual((planned["period_end_type"], planned["is_before_joining"]), ("planned", False))
+        months = parse_common({"period": "1년 2개월"}, PROFILE, as_of="20261201")
+        self.assertEqual((months["duration_months"], months["period_start"], months["is_before_joining"]),
+                         (14, None, None))
+        self.assertEqual(parse_common(ROW, PROFILE, as_of="20261201")["period_end_type"], "recorded")
 
 
 class ProjectRow(unittest.TestCase):
@@ -91,7 +100,7 @@ class LocalData(unittest.TestCase):
     def test_find_row_catalog_and_client_project_masters(self):
         from jev_loop.client_project import load_client_project_masters
         from jev_loop.data import find_row, load_catalog
-        if not (data_dir() / "raw" / "V0001.json").exists():
+        if not (subdir("raw") / "V0001.json").exists():
             self.skipTest("로컬 raw 없음 (JEVE_DATA_DIR 확인)")
         row, profile = find_row("V0001-002")
         self.assertEqual((row["row_id"], profile["person_id"]), ("V0001-002", "V0001"))

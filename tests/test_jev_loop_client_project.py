@@ -136,6 +136,32 @@ class Project(unittest.TestCase):
         self.assertEqual(reasons(result), [("period", "HIRE_DATE_UNKNOWN")])
         self.assertEqual(result["client_id"], "C1")
 
+    def test_blank_client_searches_every_client_and_takes_client_from_project(self):
+        jev = FakeJev(project_answer("P3 하이닉스 MES 구축"))
+        result = run(make_row(client="", project_name="SKHy MES 구축"), jev)
+        self.assertEqual((result["client_id"], result["project_id"], result["via"]["client"]), ("C2", "P3", "project"))
+        self.assertEqual(result["steps"][1]["client_id"], "all")
+        self.assertIn("고객사 SK하이닉스", jev.calls[0]["questions"]["project"]["criteria"]["P3 하이닉스 MES 구축"])
+
+    def test_blank_client_without_project_is_client_blank_card(self):
+        result = run(make_row(client=""), FakeJev(project_answer(NOT_LISTED)))
+        self.assertEqual(reasons(result), [("project", "CLIENT_BLANK")])
+        self.assertEqual(result["issues"][0]["detail"], "NOT_LISTED")
+        self.assertIsNone(result["client_id"])
+
+    def test_duration_only_uses_contract_length_and_finds_after_joining(self):
+        jev = FakeJev(project_answer("P2 SKT 망 고도화"))
+        result = run(make_row(period="0년 6개월"), jev)
+        self.assertEqual((result["project_id"], result["pre_hire"], result["duration_months"]), ("P2", False, 6))
+        self.assertEqual(result["steps"][1]["scope"], "length")
+        self.assertEqual(sorted(jev.calls[0]["questions"]["project"]["criteria"])[:2],
+                         ["P1 SKT 상담 AI 도입", "P2 SKT 망 고도화"])   # 12개월, 7개월 계약 모두 6개월 이상
+
+    def test_duration_only_without_project_is_duration_card(self):
+        result = run(make_row(period="1년 0개월"), FakeJev(project_answer(UNSURE), project_answer(NOT_LISTED)))
+        self.assertEqual(reasons(result), [("project", "DURATION_ONLY")])
+        self.assertIsNone(result["pre_hire"])
+
     def test_parse_period(self):
         self.assertEqual(parse_period("20250901 - 20260225"), ("20250901", "20260225"))
         for broken in ("20260225 - 20250901", "2025 - 2026", "", None, "20250901"):
