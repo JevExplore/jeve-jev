@@ -72,6 +72,10 @@ class Pieces(unittest.TestCase):
         self.assertEqual(ids(output["confirmed"]), ["S0041", "S0045"])
         self.assertEqual((output["calls"], output["issues"]), (0, []))
 
+    def test_whole_cell_in_dictionary_is_confirmed_before_splitting(self):
+        output = normalize_field("Java/Spring 개발", CATALOG, FakeJev(), {"java/spring 개발": "S0045"})
+        self.assertEqual((ids(output["confirmed"]), output["calls"]), (["S0045"], 0))
+
     def test_leftover_piece_goes_alone_with_count_question(self):
         jev = FakeJev(piece_answer("S0070 Oracle"))
         output = normalize_field("Java, 오라클", CATALOG, jev, DICTIONARY)

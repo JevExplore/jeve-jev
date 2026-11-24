@@ -157,6 +157,12 @@ def normalize_field(raw, catalog, ask_jev, dictionary=None, noun="기술",
         output["steps"].append({"path": path, "text": text, "status": loop_result["status"],
                                 "rounds": loop_result["rounds"]})
 
+    whole_id = (dictionary or {}).get(lookup_key(raw))   # 칸 전체가 사전 표기면 자르지 않고 확정 (단위업무 분석/설계자)
+    if whole_id and whole_id in name_by_id:
+        output["confirmed"].append({"id": whole_id, "name": name_by_id[whole_id], "prob": None, "via": "dict"})
+        output["steps"].append({"path": "dict", "text": raw, "id": whole_id})
+        return merge_field_result(output)
+
     pieces = split_clean_pieces(raw)
     if pieces is None:
         loop_into_output(raw, "loop")
