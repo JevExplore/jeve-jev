@@ -17,7 +17,7 @@ from .data import is_blank, lookup_key
 from .prompts import (COUNT_LABELS, COUNT_SEVERAL, NO_MORE, NOT_APPLICABLE, NOT_LISTED, TERMINAL_LABELS, UNSURE,
                       prompt_text)
 
-DEFAULT_THRESHOLD = 0.8
+DEFAULT_THRESHOLD = 0.85   # 팀 기준 (CLAUDE.md). 0.8 결과는 README 비교 절
 DEFAULT_MAXIMUM_ROUNDS = 10
 CANDIDATE_COUNT = 5
 
