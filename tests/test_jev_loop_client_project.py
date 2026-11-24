@@ -3,7 +3,7 @@ import unittest
 
 from jev_loop.client_project import build_client_project_masters, normalize_client_project
 from jev_loop.data import parse_period
-from jev_loop.project_row import parse_common
+from jev_loop.project_row import normalize_project_row, parse_common
 from jev_loop.prompts import NOT_LISTED, UNSURE
 from tests.test_jev_loop_field import FakeJev, pick
 
@@ -42,8 +42,9 @@ def make_row(**changes):
     return row
 
 
-def run(row, jev, profile=PROFILE, dictionary=DICTIONARY):
-    return normalize_client_project(row, parse_common(row, profile), jev, MASTERS, dictionary)
+def run(row, jev, profile=PROFILE, dictionary=DICTIONARY, *, masters=MASTERS, strict_project_period=False):
+    return normalize_client_project(row, parse_common(row, profile), jev, masters, dictionary,
+                                    strict_project_period=strict_project_period)
 
 
 def reasons(result):
@@ -124,6 +125,26 @@ class Project(unittest.TestCase):
         self.assertEqual(result["steps"][1]["scope"], "client")
         self.assertEqual(result["project_id"], "P3")
 
+    def test_strict_row_rejects_contracts_that_only_overlap_part_of_the_period(self):
+        row = make_row(period="20241230 - 20250102")
+        resources = {"client_project": {"masters": MASTERS, "dictionary": DICTIONARY}}
+        jev = FakeJev()
+        result = normalize_project_row(row, PROFILE, resources, jev, branches=("client_project",),
+                                       strict_project_period=True)["branches"]["client_project"]
+        self.assertEqual(reasons(result), [("project", "PROJECT_PERIOD_CONFLICT")])
+        self.assertTrue(result["is_review_needed"])
+        self.assertIsNone(result["project_id"])
+        self.assertEqual(jev.calls, [])
+
+    def test_strict_period_still_checks_eligible_holding_contracts(self):
+        projects = [dict(project, end_date="20250131") if project["id"] == "P9" else project
+                    for project in PROJECTS]
+        masters = build_client_project_masters(CLIENTS, projects, [])
+        jev = FakeJev(project_answer("P9 SK(주) 통신 플랫폼 운영"))
+        result = run(make_row(period="20241230 - 20250102"), jev, masters=masters, strict_project_period=True)
+        self.assertEqual((result["project_id"], result["client_id"], result["calls"]), ("P9", "C9", 1))
+        self.assertEqual([step["candidates"] for step in result["steps"][1:]], [0, 1])
+
     def test_answer_outside_options_is_limit(self):
         jev = FakeJev(project_answer("P3 하이닉스 MES 구축"))   # P3는 SK텔레콤 보기에 없다
         self.assertEqual(reasons(run(make_row(), jev)), [("project", "LIMIT")])
@@ -161,6 +182,16 @@ class Project(unittest.TestCase):
         result = run(make_row(period="1년 0개월"), FakeJev(project_answer(UNSURE), project_answer(NOT_LISTED)))
         self.assertEqual(reasons(result), [("project", "DURATION_ONLY")])
         self.assertIsNone(result["pre_hire"])
+
+    def test_strict_duration_cannot_confirm_any_shorter_contract(self):
+        for client, reason in (("SKT", "DURATION_ONLY"), ("", "CLIENT_BLANK")):
+            with self.subTest(client=client):
+                jev = FakeJev()
+                result = run(make_row(client=client, period="1년 1개월"), jev, strict_project_period=True)
+                self.assertEqual(reasons(result), [("project", reason)])
+                self.assertEqual(result["issues"][0]["detail"], "PROJECT_PERIOD_CONFLICT")
+                self.assertIsNone(result["project_id"])
+                self.assertEqual(jev.calls, [])
 
     def test_parse_period(self):
         self.assertEqual(parse_period("20250901 - 20260225"), ("20250901", "20260225"))

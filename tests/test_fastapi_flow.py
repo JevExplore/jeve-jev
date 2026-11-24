@@ -1,0 +1,292 @@
+"""API와 기존 정규화 엔진의 경계에서 상태 변경을 검사한다."""
+import io
+import json
+import os
+import tempfile
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from jev_loop.run import quiet_dry_run
+from tests.test_jev_loop_project_row import RESOURCES, ROW
+
+if find_spec("fastapi") and find_spec("botocore") and (find_spec("httpx") or find_spec("httpx2")):
+    from fastapi.testclient import TestClient
+
+    from botocore.exceptions import ClientError
+
+    from app.db import Database
+    from app.main import create_app
+    from app.s3_source import poll_sqs
+    from app.services.normalization import ingest_profile
+    from app.workers import api_mode, claim_job, database_from_env, finish_job, process_next
+else:
+    TestClient = None
+
+
+PERSON_ID = "V9999"
+FIRST_ROW = dict(ROW, role="PM", tech="Java")
+SECOND_ROW = dict(FIRST_ROW, row_id="V9999-002", period="20240701 - 20240831")
+PROFILE_PATH = "/normalization/profiles/" + PERSON_ID
+PARTICIPATIONS_PATH = f"/normalization/people/{PERSON_ID}/participations"
+
+
+def profile(*rows):
+    return {"person_id": PERSON_ID, "ax_start_year": "20200101", "project": list(rows)}
+
+
+def ask_jev(state, questions):
+    if "project" in questions:
+        option = "P1 SKT 상담 AI 도입"
+        return {"project": {"choice": option, "probabilities": {option: 0.9}}}
+    return quiet_dry_run(state, questions)
+
+
+@unittest.skipUnless(TestClient, "API 의존성과 httpx를 설치하면 실행합니다.")
+class FastApiFlow(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db = Database(Path(directory.name) / "api.sqlite3")
+        client = TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES))
+        self.client = client.__enter__()
+        self.addCleanup(client.__exit__, None, None, None)
+
+    def submit(self, *rows):
+        response = self.client.put(PROFILE_PATH, json=profile(*rows))
+        self.assertEqual(response.status_code, 202, response.text)
+        return response.json()
+
+    def process(self):
+        self.assertTrue(process_next(self.db, RESOURCES, ask_jev, "20261201"))
+
+    def events(self, after=0):
+        return self.client.get("/normalization/outbox", params={"after": after}).json()["events"]
+
+    def participations(self):
+        return self.client.get(PARTICIPATIONS_PATH).json()["participations"]
+
+    def decide(self, card, **values):
+        return self.client.post(f"/reviews/{card['task_id']}/decision", json={
+            "decision_revision": card["decision_revision"], "actor": "reviewer", **values,
+        })
+
+    def test_only_changed_row_runs_and_review_updates_merged_participation(self):
+        initial = self.submit(FIRST_ROW)
+        self.assertEqual(self.client.get(f"/normalization/jobs/{initial['job_ids'][0]}").json()["status"], "queued")
+        self.process()
+        event = self.events()[0]
+        self.assertEqual(event["payload"]["source_row_ids"], [FIRST_ROW["row_id"]])
+
+        needs_review = dict(SECOND_ROW, role="영문 약칭 확인")
+        diff = self.submit(FIRST_ROW, needs_review)
+        self.assertEqual(diff["changed_row_ids"], [SECOND_ROW["row_id"]])
+        self.assertEqual(diff["unchanged_count"], 1)
+        self.process()
+        self.assertEqual(self.events(event["event_id"]), [])
+
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(card["branch"], "role")
+        self.assertEqual(self.decide(card, action="approve", item_ids=["invalid"]).status_code, 422)
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0001"]).status_code, 409)
+        updated, = self.events(event["event_id"])
+        self.assertEqual(updated["event_type"], "UPSERT")
+        self.assertEqual(updated["participation_id"], FIRST_ROW["row_id"])
+        self.assertEqual(updated["payload"]["source_row_ids"], [FIRST_ROW["row_id"], SECOND_ROW["row_id"]])
+        self.assertEqual(updated["payload"]["role_ids"], ["R0001", "R0003"])
+
+    def test_requested_correction_stays_pending_until_author_saves(self):
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        requested = self.decide(card, action="changes_requested", note="수행 역할을 확인해 주세요.")
+        self.assertEqual(requested.status_code, 200)
+        self.assertEqual(requested.json()["status"], "changes_requested")
+        self.assertEqual(self.events(), [])
+
+        self.submit(FIRST_ROW)
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0001"]).status_code, 409)
+        self.process()
+        self.assertEqual(self.participations()[0]["role_ids"], ["R0001"])
+        self.assertEqual(self.client.get("/normalization/rows/V9999-001").json()["revision"], 2)
+
+    def test_pending_revision_retains_last_approval_and_delete_clears_it(self):
+        self.submit(FIRST_ROW)
+        self.process()
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        self.assertEqual(self.participations()[0]["role_ids"], ["R0001"])
+        self.assertEqual(len(self.events()), 1)
+
+        removed = self.submit()
+        self.assertEqual(removed["removed_row_ids"], [FIRST_ROW["row_id"]])
+        self.assertEqual(self.participations(), [])
+        self.assertEqual([record["event_type"] for record in self.events()], ["UPSERT", "DELETE"])
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        self.assertEqual(self.participations(), [])
+        self.assertEqual(len(self.events()), 2)
+
+    def test_automatic_decision_can_be_corrected_without_editing_raw(self):
+        self.submit(FIRST_ROW)
+        self.process()
+        body = {"row_id": FIRST_ROW["row_id"], "source_revision": 1, "branch": "role"}
+        response = self.client.post("/reviews", json=body)
+        self.assertEqual(response.status_code, 200)
+        card = response.json()
+        self.assertEqual(self.client.post("/reviews", json=body).json(), card)
+        self.assertEqual(len(self.events()), 1)
+
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)
+        row = self.client.get("/normalization/rows/V9999-001").json()
+        self.assertEqual(row["revision"], 1)
+        self.assertEqual(self.participations()[0]["role_ids"], ["R0003"])
+
+    def test_stale_running_job_cannot_record_a_result_after_edit(self):
+        initial = self.submit(FIRST_ROW)
+        stale = claim_job(self.db)
+        self.assertEqual(stale["job_id"], initial["job_ids"][0])
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        finish_job(self.db, stale, result={"unusable": "old result"})
+        self.process()
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.client.get(f"/normalization/jobs/{stale['job_id']}").json()["status"], "superseded")
+
+    def test_worker_can_claim_another_person_while_first_person_is_running(self):
+        self.submit(FIRST_ROW, SECOND_ROW)
+        other = dict(profile(dict(FIRST_ROW, row_id="V9998-001")), person_id="V9998")
+        ingest_profile(self.db, other)
+        first_worker = claim_job(self.db)
+        second_worker = claim_job(self.db)
+        self.assertEqual(first_worker["row_id"], "V9999-001")
+        self.assertEqual(second_worker["row_id"], "V9998-001")
+        self.assertIsNone(claim_job(self.db))
+        finish_job(self.db, first_worker, error="test")
+        self.assertEqual(claim_job(self.db)["row_id"], "V9999-002")
+
+    def test_demo_database_is_separate_even_for_an_explicit_dry_run(self):
+        demo_file = self.db.path.with_name("demo.sqlite3")
+        with patch.dict(os.environ, {
+            "JEVE_API_MODE": "live", "JEVE_API_DB": str(self.db.path), "JEVE_API_DEMO_DB": str(demo_file),
+        }):
+            self.assertEqual(database_from_env().path, self.db.path)
+            self.assertEqual(database_from_env(api_mode(dry_run=True)).path, demo_file)
+            with patch.dict(os.environ, {"JEVE_API_DEMO_DB": str(self.db.path)}):
+                with self.assertRaises(ValueError):
+                    database_from_env(api_mode(dry_run=True))
+
+    def test_correction_request_blocks_edits_to_other_branches(self):
+        self.submit(FIRST_ROW)
+        self.process()
+        selection = {"row_id": FIRST_ROW["row_id"], "source_revision": 1}
+        role = self.client.post("/reviews", json={**selection, "branch": "role"}).json()
+        tech = self.client.post("/reviews", json={**selection, "branch": "tech"}).json()
+        self.assertEqual(self.decide(role, action="changes_requested", note="원천 수정 필요").status_code, 200)
+        self.assertEqual(self.decide(tech, action="approve", item_ids=["S0070"]).status_code, 409)
+        row = self.client.get("/normalization/rows/V9999-001").json()
+        self.assertEqual(row["approval_status"], "changes_requested")
+        self.assertEqual(len(self.events()), 1)
+
+    def test_user2_cannot_approve_shorter_contract(self):
+        uncommon_dates = dict(FIRST_ROW, period="20241001 - 20241101")
+        self.submit(uncommon_dates)
+        self.process()
+        card = self.client.post("/reviews", json={
+            "row_id": FIRST_ROW["row_id"], "source_revision": 1, "branch": "client_project",
+        }).json()
+        self.assertEqual(self.decide(card, action="approve", project_id="P2").status_code, 422)
+        self.assertEqual(self.decide(card, action="approve", project_id="P1").status_code, 200)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_graph_batch_contains_both_events_when_participation_id_changes(self):
+        self.submit(SECOND_ROW)
+        self.process()
+        endpoint = "/normalization/outbox/batches"
+        first = self.client.get(endpoint, params={"limit": 1}).json()
+        self.assertEqual(first["batches"][0]["events"][0]["participation_id"], "V9999-002")
+
+        self.submit(FIRST_ROW, SECOND_ROW)
+        self.process()
+        merged = self.client.get(endpoint, params={"after": first["next_after"], "limit": 1}).json()
+        batch, = merged["batches"]
+        removed, inserted = batch["events"]
+        self.assertEqual((removed["event_type"], removed["participation_id"]), ("DELETE", "V9999-002"))
+        self.assertEqual((inserted["event_type"], inserted["participation_id"]), ("UPSERT", "V9999-001"))
+        self.assertEqual(inserted["payload"]["source_row_ids"], ["V9999-001", "V9999-002"])
+        replay = self.client.get(endpoint, params={"after": removed["event_id"], "limit": 1}).json()
+        self.assertEqual(replay, merged)
+
+    def test_evidence_uses_published_revision_until_new_raw_is_approved(self):
+        path = "/normalization/rows/V9999-001/evidence/"
+        self.submit(FIRST_ROW)
+        self.process()
+        self.assertEqual(self.participations()[0]["segments"][0]["source_revision"], 1)
+        self.assertEqual(self.client.get(path + "1").json()["raw"], FIRST_ROW)
+
+        edited = dict(FIRST_ROW, role="영문 약칭 확인")
+        self.submit(edited)
+        self.process()
+        self.assertEqual(self.client.get(path + "2").status_code, 404)
+        self.assertEqual(self.client.get(path + "1").json()["raw"], FIRST_ROW)
+        self.assertEqual(self.participations()[0]["segments"][0]["source_revision"], 1)
+
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0001"]).status_code, 200)
+        self.assertEqual(self.client.get(path + "2").json()["raw"], edited)
+        self.assertEqual(self.events()[-1]["payload"]["segments"][0]["source_revision"], 2)
+
+    def test_s3_versions_and_duplicate_events_only_enqueue_latest_snapshot(self):
+        def message(version, sequence):
+            event = {"Records": [{"eventName": "ObjectCreated:Put", "s3": {
+                "bucket": {"name": "raw"}, "object": {
+                    "key": "profiles/a+b.json", "versionId": version, "sequencer": sequence,
+                },
+            }}]}
+            return {"Body": json.dumps(event), "ReceiptHandle": version}
+
+        s3, sqs = Mock(), Mock()
+        sqs.receive_message.return_value = {
+            "Messages": [message("latest", "0B"), message("old", "A"), message("latest", "B")],
+        }
+
+        def get_object(*, Bucket, Key, VersionId):
+            self.assertEqual((Bucket, Key), ("raw", "profiles/a b.json"))
+            rows = [FIRST_ROW] if VersionId == "latest" else [FIRST_ROW, SECOND_ROW]
+            return {"Body": io.BytesIO(json.dumps(profile(*rows)).encode())}
+
+        s3.get_object.side_effect = get_object
+        processed = poll_sqs(self.db, s3, sqs, "queue", bucket="raw", prefix="profiles/")
+        self.assertEqual([entry["ignored_stale"] for entry in processed], [False, True, True])
+        self.assertEqual(sqs.delete_message.call_count, 3)
+        self.assertEqual(s3.get_object.call_count, 1)
+        self.process()
+        self.assertFalse(process_next(self.db, RESOURCES, ask_jev, "20261201"))
+        self.assertEqual(len(self.participations()), 1)
+
+
+    def test_deleting_an_old_s3_version_during_fetch_only_acks_if_superseded(self):
+        source_key = "s3://raw/profiles/person.json"
+        s3, sqs = Mock(), Mock()
+
+        def message(version, sequencer):
+            event = {"Records": [{"eventName": "ObjectCreated:Put", "s3": {
+                "bucket": {"name": "raw"}, "object": {
+                    "key": "profiles/person.json", "versionId": version, "sequencer": sequencer,
+                },
+            }}]}
+            return {"Body": json.dumps(event), "ReceiptHandle": version}
+
+        def get_object(*, Bucket, Key, VersionId):
+            if VersionId == "old":
+                ingest_profile(self.db, profile(FIRST_ROW), source_key=source_key, source_version="current",
+                               source_sequencer="B")
+            raise ClientError({"Error": {"Code": "NoSuchVersion"}}, "GetObject")
+
+        sqs.receive_message.return_value = {"Messages": [message("old", "A"), message("missing", "C")]}
+        s3.get_object.side_effect = get_object
+        with self.assertLogs("app.s3_source", level="ERROR"):
+            processed = poll_sqs(self.db, s3, sqs, "queue", bucket="raw", prefix="profiles/")
+        self.assertEqual([item["ignored_stale"] for item in processed], [True])
+        sqs.delete_message.assert_called_once_with(QueueUrl="queue", ReceiptHandle="old")

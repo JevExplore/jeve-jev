@@ -15,6 +15,83 @@ V0001-009 "TA" 20040202 - 20040430  +  V0001-010 "PL" 20040501 - 20040531  →  
 - 자동 확정은 **사전 완전일치 또는 Jev 확률 0.85 이상**(팀 기준)뿐이다. 나머지는 후보, 확률, 이력 맥락을 붙여 데이터 관리자(User2)에게 넘긴다
 - 세 갈래가 모두 확정된 행만 **사람 단위 참여**로 묶어 그래프에 올린다. User2를 기다리는 행은 판정 테이블에만 남는다
 
+## FastAPI 백엔드
+
+`branch/feat3`은 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 RDB에 기록한다. 현재 팀 통합용 저장소는 SQLite다. 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
+
+```mermaid
+flowchart LR
+    Raw["S3 원천 프로필"] --> Queue["SQS 변경 알림"]
+    Queue --> Reg["수신 워커"]
+    Local["개발용 PUT"] --> Reg
+    Reg --> Jobs["RDB 원천 버전과 작업"]
+    Jobs --> Normalize["정규화 워커"]
+    Normalize --> Engine["jev_loop 사전, Master, Jev"]
+    Engine --> Work["RDB 판정과 검토 카드"]
+    Admin["User2 검토 API"] --> Work
+    Work -->|세 갈래 확정| Final["확정 참여와 outbox"]
+    Final -.-> Graph["별도 GraphDB 적재"]
+```
+
+### 파일 구조
+
+| 위치 | 역할 |
+|---|---|
+| `app/main.py`, `app/routers/`, `app/schemas.py` | FastAPI 서버, 접수와 조회, User2 검토, 입력 JSON 검증 |
+| `app/s3_source.py`, `app/services/normalization.py` | S3 이벤트로 정확한 프로필 버전을 읽고 `row_id`별로 비교해 작업을 등록 |
+| `app/workers.py`, `jev_loop/` | 등록된 작업을 가져와 원천 한 행의 고객사와 프로젝트, 기술, 역할을 판정 |
+| `app/services/reviews.py` | User2의 승인과 수정 요청, 버전 충돌 검사, 결정 이력 |
+| `app/db.py`, `app/services/publication.py` | 원천과 판정을 RDB에 보존하고, 확정 참여의 변경과 전달 이벤트를 같은 트랜잭션에서 저장 |
+
+### 로컬에서 시작
+
+Python 3.10 이상을 사용한다. 팀 공용 `n_data`를 저장소와 같은 상위 폴더에 두거나 `JEVE_DATA_DIR`에 경로를 직접 지정한다.
+
+```bash
+git clone --branch branch/feat3 https://github.com/JevExplore/jeve-jev.git
+cd jeve-jev
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-api.txt
+export JEVE_DATA_DIR="$(cd ../n_data && pwd)"
+export JEVE_AS_OF=20261201
+export JEVE_API_MODE=demo
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+다른 터미널에서도 같은 가상환경과 세 환경변수를 설정하고 `python -m app.workers`를 실행한다. 데모 모드에서는 Jev 질문에 판단 불가를 반환하므로 사전, RDB, 검토 흐름을 확인할 수 있다. 실제 Jev로 판정할 때는 양쪽을 `JEVE_API_MODE=live`로 실행하고 워커에 Jev 키를 설정한다. 데모 DB 기본값은 `output/fastapi-demo.sqlite3`, 실제 판정용은 `output/fastapi.sqlite3`이다. 경로 변경은 각각 `JEVE_API_DEMO_DB`, `JEVE_API_DB`로 하고 같은 모드의 프로세스에는 같은 절대 경로를 사용한다.
+
+```bash
+curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
+  -H 'Content-Type: application/json' \
+  --data-binary "@$JEVE_DATA_DIR/n_raw/V0001.json"
+```
+
+### API와 워커가 하는 일
+
+| 요청 | 설명 |
+|---|---|
+| `GET /docs` | API와 요청 형식을 확인하고 로컬에서 테스트 |
+| `PUT /normalization/profiles/{person_id}` | 개발용 전체 프로필 접수. `202`와 작업 ID를 즉시 반환. 기존 행은 ID를 유지하고 새 행은 미사용 ID를 붙임. 빠진 행은 삭제로 처리하므로 항상 전체 배열을 보냄 |
+| `GET /normalization/jobs/{job_id}` | 처리 상태 확인. `POST /normalization/jobs/{job_id}/retry`는 실패한 최신 행만 다시 큐에 등록 |
+| `GET /normalization/rows/{row_id}` | 최신 원천 버전의 판정과 승인 상태 확인. 작업이 `completed`여도 User2 검토 상태일 수 있음 |
+| `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성 |
+| `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409` |
+| `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
+| `GET /normalization/outbox/batches?after=0` | GraphDB 전달 배치 조회. 한 번의 재계산에서 나온 참여 삭제와 추가를 함께 반환 |
+| `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
+
+### S3에 연결할 때
+
+버전 관리를 켠 S3 버킷의 원천 접두사에 `s3:ObjectCreated:*` 알림을 설정하고 표준 SQS를 연결한다. `JEVE_RAW_BUCKET`, `JEVE_RAW_PREFIX`, `JEVE_SQS_URL`을 지정한 뒤 `JEVE_API_MODE=live python -m app.workers --sqs`로 수신 워커를 실행한다. 같은 DB를 보는 별도 정규화 워커가 작업을 이어받는다. S3 원천 파일의 실제 편집과 최초 일괄 업로드는 원천 시스템 쪽에서 수행한다. 버전 알림을 중복 수신해도 한 번만 등록하고 뒤늦게 도착한 이전 버전은 건너뛴다. DB 저장 뒤 SQS 메시지를 확인 처리한다. 전체 S3 객체 삭제 이벤트는 이 브랜치의 접수 범위 밖이며, 프로필에서 이력 한 건을 빼고 저장하면 해당 이력의 삭제를 처리한다.
+
+운영 연결에는 RDS PostgreSQL 마이그레이션, Spring Boot 인증과 내부 API 연결, SQS와 IAM 설정, Neo4j 소비자가 필요하다. 현재 API는 로컬 통합용으로 실행한다. 실제 AWS와 Neo4j를 붙이기 전에는 [통합 검증 순서](DESIGN.md#통합-검증-순서)를 따른다. 초기 로컬 실험에서 만든 SQLite 파일을 재사용한다면 과거 단일 이벤트에는 구간 버전이 빠질 수 있으므로, 최신 계약으로 시연할 때는 새 데모 DB에 원천을 접수한다.
+
+```bash
+python -m pip install 'httpx>=0.27,<1'
+python -m unittest discover -s tests
+```
+
 ## 데이터
 
 | 데이터 | 규모 | 쓰임 |
@@ -272,7 +349,7 @@ skeleton 3,700행(한 행 = 한 참여, 빈칸과 개월 수 없음) 결과는 [
 
 ## 아직 하지 않은 것
 
-- User2 결정을 결과와 사전에 반영해 다시 묶는 흐름 (지금은 카드만 만든다)
+- 승인된 별칭을 공용 사전에 등록하고 영향을 받는 다음 이력에 적용하는 운영 흐름. 이 브랜치는 개별 User2 결과와 참여 재계산을 처리한다
 - 역할 칸 `;` 뒤 상세 처리 **[제안]**
 - 프로젝트명, 기술 빈칸과 오타가 든 데이터
 - 한 갈래에서 예외가 나면 그 행 전체가 `error`로 남는다 (다른 행과 사람은 계속)
