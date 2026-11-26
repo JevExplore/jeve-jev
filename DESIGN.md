@@ -9,13 +9,13 @@
 
 ### 중간발표와 브랜치의 관계
 
-중간발표 슬라이드 7은 원천 행 정규화와 User2 검토, 8은 RDS 작업 영역과 확정 영역 및 Neo4j, 9는 User1 질의 처리, 11은 React, Spring Boot, FastAPI의 배치를 다룬다. 아래는 그 구조에서 `branch/feat3`을 연결하는 제안이다.
+중간발표 슬라이드 7은 원천 행 정규화와 User2 검토, 8은 RDS 작업 영역과 확정 영역 및 Neo4j, 9는 User1 질의 처리, 11은 React, Spring Boot, FastAPI의 배치를 다룬다. 아래는 그 구조에서 `Feat/3-fastApiServer`을 연결하는 제안이다.
 
 | 담당 | 운영에서 맡을 일 | 팀 Git에서 확인한 상태 |
 |---|---|---|
 | React | User1 검색, User2 검토 카드와 승인 응답 표시 | 로그인 API 호출과 기본 화면 구성 |
 | Spring Boot | 외부 API와 로그인, User2 권한 확인, 내부 서비스 호출, Neo4j 실행과 검색 응답 조립 | `develop`에서 로그인, JWT, 사용자 테이블. 정규화, 검토, 그래프, 검색 연결이 다음 단계 |
-| FastAPI와 Python 워커 | S3 변경 접수, 기존 Jev 엔진 호출, 판정과 승인 결과 저장, 참여 재계산 | `branch/feat3`에서 SQLite로 이력 등록부터 outbox까지 검증 |
+| FastAPI와 Python 워커 | S3 변경 접수, 기존 Jev 엔진 호출, 판정과 승인 결과 저장, 참여 재계산 | `Feat/3-fastApiServer`에서 SQLite로 이력 등록부터 outbox까지 검증 |
 | GraphDB팀 | 확정 참여 반영, 질의 정규화 결과와 Cypher 변환 연동, 검증된 참여 검색 | 질의 정규화와 Cypher 변환이 각각 별도 브랜치에 있음 |
 
 [React](https://github.com/JevExplore/jeve-client/tree/main) [Spring Boot](https://github.com/JevExplore/jeve-server/tree/develop) [질의 정규화](https://github.com/JevExplore/jeve-graphdb/tree/Feat-7-askAndJev) [Cypher 변환](https://github.com/JevExplore/jeve-graphdb/tree/Feat/6-blockToCypher)
@@ -35,7 +35,7 @@
 - `GET /normalization/outbox/batches?after=0`은 한 번의 재계산에서 생긴 변경을 완전한 배치로 반환한다. `limit`은 배치 개수다. 소비자는 배치 전체를 Neo4j의 한 트랜잭션에 적용하고 마지막 성공 `event_id`를 저장한다. 재시작 시 그 ID를 `after`로 보낸다. 배치 중간 커서가 전달되면 해당 배치 전체가 다시 올 수 있으므로 참여 ID와 처리 버전을 기준으로 중복 적용을 막는다. RDB는 확정 상태의 기준이므로 Neo4j 재구축은 확정 참여에서 시작한다.
 - 기간이 붙은 역할과 기술 조건은 **동일 구간**을 기준으로 검사한다. 예컨대 1차 구간에만 기술을 썼다면 참여 전체의 기술 합집합과 2차 구간 날짜를 조합하면 오탐이 생긴다. GraphDB에 구간을 보존하고 Cypher의 기간 조건과 역할/기술 조건을 같은 구간에 적용한다.
 - 각 구간의 `row_id`와 `source_revision`을 검색 근거 키로 넘긴다. 사용자가 근거를 열면 이 버전의 RDB 원문을 조회한다. 신규 승인 대기 중에 최신 원천을 보여 주면 검색 당시 승인 근거와 달라진다.
-- 현재 outbox 범위는 참여다. GraphDB팀에서 기존 `HAS_SKILL`, `WORKED_WITH`를 유지하려면 승인 참여/구간과 별도 보유기술 기준으로 파생 관계를 갱신하는 계약이 필요하다. 검색 경로는 자연어 조건 추출 → 질의 코드 정규화 → Cypher 생성 → Neo4j 조회 → RDB 근거 결합이다. `branch/feat3`의 API는 위 적재와 근거 계약까지 제공하며, 자연어 검색 연결은 팀 통합 단계다.
+- 현재 outbox 범위는 참여다. GraphDB팀에서 기존 `HAS_SKILL`, `WORKED_WITH`를 유지하려면 승인 참여/구간과 별도 보유기술 기준으로 파생 관계를 갱신하는 계약이 필요하다. 검색 경로는 자연어 조건 추출 → 질의 코드 정규화 → Cypher 생성 → Neo4j 조회 → RDB 근거 결합이다. `Feat/3-fastApiServer`의 API는 위 적재와 근거 계약까지 제공하며, 자연어 검색 연결은 팀 통합 단계다.
 
 ### 통합 검증 순서
 

@@ -17,7 +17,7 @@ V0001-009 "TA" 20040202 - 20040430  +  V0001-010 "PL" 20040501 - 20040531  →  
 
 ## FastAPI 백엔드
 
-`branch/feat3`은 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 RDB에 기록한다. 현재 팀 통합용 저장소는 SQLite다. 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
+`Feat/3-fastApiServer`은 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 RDB에 기록한다. 현재 팀 통합용 저장소는 SQLite다. 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
 
 ```mermaid
 flowchart LR
@@ -48,7 +48,7 @@ flowchart LR
 Python 3.10 이상을 사용한다. 팀 공용 `n_data`를 저장소와 같은 상위 폴더에 두거나 `JEVE_DATA_DIR`에 경로를 직접 지정한다.
 
 ```bash
-git clone --branch branch/feat3 https://github.com/JevExplore/jeve-jev.git
+git clone --branch Feat/3-fastApiServer https://github.com/JevExplore/jeve-jev.git
 cd jeve-jev
 python3 -m venv .venv
 source .venv/bin/activate
@@ -76,7 +76,8 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | `GET /normalization/jobs/{job_id}` | 처리 상태 확인. `POST /normalization/jobs/{job_id}/retry`는 실패한 최신 행만 다시 큐에 등록 |
 | `GET /normalization/rows/{row_id}` | 최신 원천 버전의 판정과 승인 상태 확인. 작업이 `completed`여도 User2 검토 상태일 수 있음 |
 | `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성 |
-| `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409` |
+| `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409`. **승인 + 사전 추가**는 `register_alias: true`(걸린 표기가 여럿이면 `aliases: [{text, item_id}]`) |
+| `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`) |
 | `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
 | `GET /normalization/outbox/batches?after=0` | GraphDB 전달 배치 조회. 한 번의 재계산에서 나온 참여 삭제와 추가를 함께 반환 |
 | `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
@@ -89,7 +90,13 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
 
 - 실험 CLI는 `python -m jev_loop.growth --cutoff 2022 --as-of 20261201 --lang en`이다. 이 명령은 실제 Jev를 호출하고, `after/gold/`는 실험의 User2 응답 모사와 채점에서만 쓴다.
 - FastAPI는 열린 카드에서 원문과 후보를 보고 마스터 코드를 선택하거나 작성자에게 수정을 요청한다. 승인하면 해당 이력의 판정과 참여만 갱신한다. 별칭 학습 실험에서 쓰는 정답과 등록 로그는 FastAPI의 입력으로 사용하지 않는다.
-- 운영 초기 사전을 교체할 때는 검수된 팀 사전 파일 세 개를 배포하고 새 워커를 시작한다. 현재 워커는 시작 시 팀 사전을 읽고 사용한다.
+- **사전은 채택 파이프라인대로 쌓인다.** 워커는 시작 사전 `n_data/dictionary`(0.4.0, 팀 사전 + 초기 구축)를 읽고, 행마다 DB `dictionary_rules`의 운영 중 등록을 얹어 판정한다
+  - Jev가 조각(개수 "하나")이나 고객사 표기를 **0.95 이상**으로 고르면 워커가 바로 등록한다 (`origin = jev`)
+  - User2가 카드에서 **승인 + 사전 추가**를 누른 표기만 등록한다 (`origin = user2`). 그냥 승인은 그 행만 확정한다. 같은 답 두 번 자동 등록은 하지 않는다
+  - 표기 하나는 코드 하나. Jev 등록이 다른 코드와 부딪히면 그 표기를 막고(`blocked`), User2 등록이 부딪히거나 막힌 표기면 `409`로 알려 주고 아무것도 바꾸지 않는다
+  - 시작 사전에 있는 표기, 팀이 정할 수 없는 표기(`팀장`, `Architect`, `사업관리`, `품질관리`, `이슈관리`), 프로젝트명은 등록하지 않는다
+  - 새로 등록된 표기는 다음에 처리하는 행부터 쓰인다. 이미 열린 카드를 다시 판정하지는 않는다
+- 워커는 참여 기간을 품는 계약이 없으면 그 고객사 전체 계약으로 넓혀 묻는다(채택 파이프라인과 같음). `--strict-period`를 주면 넓히지 않고 `PROJECT_PERIOD_CONFLICT` 카드로 보낸다
 
 ### S3에 연결할 때
 
