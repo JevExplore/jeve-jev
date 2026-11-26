@@ -1,0 +1,12 @@
+.git
+.github
+k8s
+.env
+.env.*
+output/
+cache/
+docs/
+__pycache__/
+*.pyc
+*.sqlite3
+*.db

@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jeve-jev
+  namespace: p2-3
+  labels:
+    app: jeve-jev
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  # SQLite 단일 파드 쓰기 보장을 위해 Recreate 전략 사용
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jeve-jev
+  template:
+    metadata:
+      labels:
+        app: jeve-jev
+    spec:
+      serviceAccountName: s3-access
+      initContainers:
+        - name: sync-master-dict
+          image: amazon/aws-cli:2.17.54
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              mkdir -p /data/n_data/n_master /data/n_data/dictionary
+              aws s3 sync "s3://${S3_BUCKET}/n_data/n_master" /data/n_data/n_master --only-show-errors
+              aws s3 sync "s3://${S3_BUCKET}/n_data/dictionary" /data/n_data/dictionary --only-show-errors
+              ln -sfn /data/n_data/n_master /data/n_data/master
+          envFrom:
+            - configMapRef: { name: s3-config }
+          resources:
+            requests: { cpu: 50m,  memory: 128Mi }
+            limits:   { cpu: 200m, memory: 256Mi }
+          volumeMounts:
+            - { name: ref-data, mountPath: /data }
+      containers:
+        - name: jeve-jev
+          image: __IMAGE__
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - { name: TZ,               value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,    value: "live" }
+            - { name: JEVE_DATA_DIR,    value: "/data/n_data" }
+            - { name: JEVE_API_DB,      value: "/var/lib/jeve/fastapi.sqlite3" }
+            - { name: JEVE_API_DEMO_DB, value: "/var/lib/jeve/fastapi-demo.sqlite3" }
+          envFrom:
+            - configMapRef: { name: s3-config }
+            - secretRef: { name: app-secrets }
+          resources:
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+          startupProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 20
+            timeoutSeconds: 3
+          volumeMounts:
+            - { name: ref-data,  mountPath: /data,         readOnly: true }
+            - { name: sqlite-db, mountPath: /var/lib/jeve }
+        - name: jeve-jev-worker
+          image: __IMAGE__
+          # SQS 미사용(SKALA 제약): SQLite 큐를 1초마다 폴링해 정규화 작업 처리
+          command: ["python", "-m", "app.workers"]
+          env:
+            - { name: TZ,               value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,    value: "live" }
+            - { name: JEVE_DATA_DIR,    value: "/data/n_data" }
+            - { name: JEVE_API_DB,      value: "/var/lib/jeve/fastapi.sqlite3" }
+            - { name: JEVE_API_DEMO_DB, value: "/var/lib/jeve/fastapi-demo.sqlite3" }
+          envFrom:
+            - configMapRef: { name: s3-config }
+            - secretRef: { name: app-secrets }
+          resources:
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: ref-data,  mountPath: /data,         readOnly: true }
+            - { name: sqlite-db, mountPath: /var/lib/jeve }
+      volumes:
+        - name: ref-data
+          emptyDir: {}
+        - name: sqlite-db
+          persistentVolumeClaim:
+            claimName: jev-sqlite-data

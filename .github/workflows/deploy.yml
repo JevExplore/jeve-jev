@@ -1,0 +1,57 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-jev-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-2
+  EKS_CLUSTER: skala-pg
+  K8S_NAMESPACE: p2-3
+  ECR_REPO: teams/p2-3/app
+  SERVICE_NAME: jev
+  DEPLOYMENT_NAME: jeve-jev
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::881490135253:role/gha-p2-3
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Build & push linux/amd64 image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          IMAGE="${ECR_REGISTRY}/${ECR_REPO}:${SERVICE_NAME}-${GIT_SHA}"
+          docker build --platform linux/amd64 -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Deploy to EKS (skala-pg / p2-3)
+        id: deploy
+        run: |
+          aws eks update-kubeconfig --name "${EKS_CLUSTER}" --region "${AWS_REGION}"
+          kubectl -n "${K8S_NAMESPACE}" apply -f k8s/service.yaml
+          sed "s|__IMAGE__|${IMAGE}|g" k8s/deployment.yaml | kubectl -n "${K8S_NAMESPACE}" apply -f -
+          kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${DEPLOYMENT_NAME}" --timeout=300s
+      - name: Rollout failure diagnostics & rollback
+        if: failure() && steps.deploy.outcome == 'failure'
+        run: |
+          kubectl -n "${K8S_NAMESPACE}" get pods -l "app=${DEPLOYMENT_NAME}" -o wide || true
+          kubectl -n "${K8S_NAMESPACE}" describe pods -l "app=${DEPLOYMENT_NAME}" | tail -40 || true
+          kubectl -n "${K8S_NAMESPACE}" logs -l "app=${DEPLOYMENT_NAME}" --tail=50 --all-containers || true
+          kubectl -n "${K8S_NAMESPACE}" rollout undo "deployment/${DEPLOYMENT_NAME}" || true

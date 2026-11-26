@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: jeve-jev
+  namespace: p2-3
+  labels:
+    app: jeve-jev
+spec:
+  type: ClusterIP
+  selector:
+    app: jeve-jev
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
