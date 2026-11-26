@@ -1,6 +1,6 @@
 """Apply User2 decisions to the current source revision and keep an audit record."""
 
-from app.db import decode, encode
+from app.db import AliasConflict, decode, encode, register_alias
 from app.services.publication import rebuild_participations
 from jev_loop.client_project import project_covers_period
 
@@ -42,7 +42,8 @@ def review_response(record):
         "status": record["status"],
         "card": decode(record["result"])["branches"][record["branch"]],
         "last_decision": {
-            "action": record["last_action"], "actor": record["last_actor"], "note": detail["note"]
+            "action": record["last_action"], "actor": record["last_actor"], "note": detail["note"],
+            "registered": detail.get("registered", []),
         } if detail else None,
     }
 
@@ -145,6 +146,34 @@ def confirm_project(card, common, decision, masters):
                 domain_id=masters["client_domain"].get(client_id), via={"client": "user2"})
 
 
+def alias_pairs(branch, previous_card, card, decision):
+    """"승인 + 사전 추가"로 넣을 (사전 종류, 표기, 코드) 목록. 프로젝트명은 넣지 않는다."""
+    targets = [issue["target"] for issue in previous_card["issues"]
+               if issue.get("target") and issue["reason"] != "END_LOW"]
+    if branch == "client_project":
+        clients = [issue["target"] for issue in previous_card["issues"]
+                   if issue.get("field") == "client" and issue.get("target")]
+        if not clients:
+            raise InvalidDecision("프로젝트명은 사전에 넣지 않습니다. 고객사 표기가 걸린 카드에서만 사전 추가를 할 수 있습니다.")
+        return [("client", clients[0], card["client_id"])]
+    chosen = decision["item_ids"] or []
+    if decision["aliases"]:
+        pairs = [(item["text"], item["item_id"]) for item in decision["aliases"]]
+    else:
+        before = {entry["id"] for entry in previous_card["confirmed"]}
+        new_ids = [item_id for item_id in chosen if item_id not in before]
+        if len(targets) != 1 or len(new_ids) != 1:
+            raise InvalidDecision("어느 표기를 어느 코드로 사전에 넣을지 aliases로 알려 주세요.")
+        pairs = [(targets[0], new_ids[0])]
+    allowed = set(targets) | {previous_card.get("raw")}
+    for text, item_id in pairs:
+        if text not in allowed:
+            raise InvalidDecision(f"'{text}'는 이 카드에서 걸린 표기가 아닙니다.")
+        if item_id not in chosen:
+            raise InvalidDecision(f"{item_id}는 이번에 확정한 코드가 아닙니다.")
+    return [(branch, text, item_id) for text, item_id in pairs]
+
+
 def decide(db, task_id, decision, get_resources):
     with db.transaction() as connection:
         record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = ?", (task_id,)).fetchone()
@@ -164,7 +193,7 @@ def decide(db, task_id, decision, get_resources):
         if action == "changes_requested":
             if record["status"] != "open":
                 raise ReviewConflict("수정 요청은 열린 검토 카드에서 할 수 있습니다.")
-            if not decision["note"] or any(
+            if not decision["note"] or decision.get("register_alias") or any(
                 decision[key] is not None for key in ("item_ids", "project_id", "client_id", "pre_hire")
             ):
                 raise InvalidDecision("수정 요청에는 작성자에게 전달할 note를 입력하세요.")
@@ -183,6 +212,16 @@ def decide(db, task_id, decision, get_resources):
             else:
                 card = confirm_field(previous_card, decision, resources[branch]["catalog"])
             card.update(issues=[], is_review_needed=False)
+            registered = []
+            if decision.get("register_alias"):
+                for kind, text, item_id in alias_pairs(branch, previous_card, card, decision):
+                    try:
+                        outcome = register_alias(connection, resources, kind, text, item_id, "user2",
+                                                 row_id=record["row_id"], task_id=task_id, actor=decision["actor"])
+                    except AliasConflict as error:
+                        raise ReviewConflict(str(error)) from error
+                    registered.append({"kind": kind, "text": text, "item_id": item_id, "outcome": outcome})
+            decision = dict(decision, registered=registered)
             result["branches"][branch] = card
             connection.execute(
                 "UPDATE row_results SET result = ? WHERE row_id = ? AND revision = ?",

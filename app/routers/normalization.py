@@ -106,3 +106,16 @@ def get_outbox(request: Request, after: int = Query(0, ge=0), limit: int = Query
 @router.get("/outbox/batches")
 def get_outbox_batches(request: Request, after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200)):
     return list_batches(request.app.state.db, after, limit)
+
+
+@router.get("/dictionary")
+def list_dictionary_rules(request: Request, kind: str | None = None, status: str | None = None):
+    """운영 중 사전에 더하거나 막은 표기 (시작 사전 n_data/dictionary 0.4.0 위에 얹힌 것)."""
+    with request.app.state.db.transaction(write=False) as connection:
+        rules = connection.execute(
+            """SELECT rule_id, kind, alias_key, item_id, origin, status, row_id, task_id, actor, reason, created_at
+               FROM dictionary_rules WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR status = ?)
+               ORDER BY rule_id""",
+            (kind, kind, status, status),
+        ).fetchall()
+    return {"rules": [dict(rule) for rule in rules]}

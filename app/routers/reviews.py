@@ -19,6 +19,13 @@ class ReviewOpening(BaseModel):
     branch: Literal["client_project", "tech", "role"]
 
 
+class AliasRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    text: str = Field(min_length=1, max_length=200)
+    item_id: str = Field(min_length=1)
+
+
 class ReviewDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -30,6 +37,10 @@ class ReviewDecision(BaseModel):
     project_id: Optional[str] = Field(default=None, min_length=1)
     client_id: Optional[str] = Field(default=None, min_length=1)
     pre_hire: Optional[bool] = None
+    # "승인 + 사전 추가": 이 표기를 사전에 넣어 다음부터 사전에서 확정. 승인(approve)일 때만.
+    # aliases를 비우면 카드의 걸린 표기가 하나이고 새로 고른 코드가 하나일 때 그 둘을 짝지어 넣는다
+    register_alias: bool = False
+    aliases: Optional[list[AliasRegistration]] = None
 
 
 @router.get("")
