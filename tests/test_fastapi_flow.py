@@ -308,3 +308,90 @@ class FastApiFlow(unittest.TestCase):
             processed = poll_sqs(self.db, s3, sqs, "queue", bucket="raw", prefix="profiles/")
         self.assertEqual([item["ignored_stale"] for item in processed], [True])
         sqs.delete_message.assert_called_once_with(QueueUrl="queue", ReceiptHandle="old")
+
+    # ------------------------------------------------------------ 운영 중 사전 등록 (채택 파이프라인)
+    def dictionary(self):
+        return self.client.get("/normalization/dictionary").json()["rules"]
+
+    def test_jev_pick_at_095_is_registered_and_next_row_uses_dictionary(self):
+        def confident(state, questions):
+            if state.get("조각") == "개발 담당":
+                return {"pick": {"choice": "R0003 개발자", "probabilities": {"R0003 개발자": 0.97}},
+                        "count": {"choice": "하나", "probabilities": {"하나": 0.95}}}
+            return ask_jev(state, questions)
+
+        self.submit(dict(FIRST_ROW, role="개발 담당"))
+        self.assertTrue(process_next(self.db, RESOURCES, confident, "20261201"))
+        rule, = self.dictionary()
+        self.assertEqual((rule["kind"], rule["alias_key"], rule["item_id"], rule["origin"]),
+                         ("role", "개발 담당", "R0003", "jev"))
+
+        self.submit(dict(FIRST_ROW, role="개발 담당"), dict(SECOND_ROW, role="개발 담당"))
+        self.process()
+        role = self.client.get("/normalization/rows/V9999-002").json()["result"]["branches"]["role"]
+        self.assertEqual([(item["id"], item["via"]) for item in role["confirmed"]], [("R0003", "dict")])
+        self.assertEqual(role["trace"]["calls"], 0)
+
+    def test_user2_approve_and_register_alias(self):
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        response = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["last_decision"]["registered"],
+                         [{"kind": "role", "text": "영문 약칭 확인", "item_id": "R0003", "outcome": "added"}])
+        rule, = self.dictionary()
+        self.assertEqual((rule["origin"], rule["actor"], rule["task_id"]), ("user2", "reviewer", card["task_id"]))
+
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"), dict(SECOND_ROW, role="영문 약칭 확인"))
+        self.process()
+        self.assertEqual(self.client.get("/reviews").json(), [])
+
+    def test_plain_approve_does_not_register(self):
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)
+        self.assertEqual(self.dictionary(), [])
+
+    def test_ambiguous_notation_cannot_be_registered_and_nothing_changes(self):
+        self.submit(dict(FIRST_ROW, role="팀장"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        refused = self.decide(card, action="approve", item_ids=["R0001"], register_alias=True)
+        self.assertEqual(refused.status_code, 409)
+        self.assertEqual(self.dictionary(), [])
+        self.assertEqual(self.client.get("/reviews").json()[0]["status"], "open")
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0001"]).status_code, 200)
+
+    def test_user2_alias_on_blocked_notation_is_refused(self):
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        with self.db.transaction() as connection:     # Jev 등록이 다른 코드와 부딪혀 막힌 표기
+            connection.execute("""INSERT INTO dictionary_rules (kind, alias_key, item_id, origin, status, reason)
+                                  VALUES ('role', '영문 약칭 확인', NULL, 'jev', 'blocked', '코드가 갈림')""")
+        card, = self.client.get("/reviews").json()
+        refused = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
+        self.assertEqual(refused.status_code, 409)
+        self.assertEqual(self.client.get("/reviews").json()[0]["status"], "open")
+
+    def test_alias_must_be_a_flagged_notation_of_the_card(self):
+        self.submit(dict(FIRST_ROW, role="PM, 영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        wrong = self.decide(card, action="approve", item_ids=["R0001", "R0003"], register_alias=True,
+                            aliases=[{"text": "PM", "item_id": "R0003"}])
+        self.assertEqual(wrong.status_code, 422)
+
+    def test_project_name_is_never_registered(self):
+        def unsure_project(state, questions):
+            if "project" in questions:
+                return {"project": {"choice": "판단 불가", "probabilities": {"판단 불가": 0.9}}}
+            return ask_jev(state, questions)
+
+        self.submit(FIRST_ROW)
+        self.assertTrue(process_next(self.db, RESOURCES, unsure_project, "20261201"))
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(card["branch"], "client_project")
+        refused = self.decide(card, action="approve", project_id="P1", register_alias=True)
+        self.assertEqual(refused.status_code, 422)
