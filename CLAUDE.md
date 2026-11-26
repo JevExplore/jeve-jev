@@ -39,6 +39,11 @@ python3 -m unittest discover -s tests           # 테스트
 - 원천은 한 행이 한 프로젝트다. 병합 행이 들어오면 전처리가 에러로 멈춘다
 
 
+## 레포 정보 (협업)
+
+- 커밋 전 검사: `python -m unittest discover -s tests`
+- `Feat/3-fastApiServer`의 `deploy.yml`은 `main` push에 돈다. 이 브랜치가 `main`에 머지된 뒤부터는 머지가 곧 배포
+
 ## 협업 규칙 (JevE 레포 공통)
 
 팀원 여러 명이 같이 쓰는 레포라 이슈, 브랜치, PR, 커밋이 그대로 협업 이력으로 남는다.
@@ -52,6 +57,7 @@ python3 -m unittest discover -s tests           # 테스트
 1. **이슈.** `gh issue list`로 관련 이슈가 있는지 본다. 없으면 템플릿대로 이슈부터 만든다
    - 라벨은 대응표대로, assignee는 `@me`
    - 큰 작업을 나눈 이슈면 상위 이슈의 sub-issue로 건다. 앞 이슈가 끝나야 할 수 있으면 blocked by로 건다
+   - 오타, 문서 한 줄 같은 작은 수정도 이슈를 만든다. Chore나 Docs로 짧게 쓰면 된다
 2. **브랜치.** `main`을 최신으로 받고 그 위에서 판다
    ```bash
    git switch main && git pull origin main
@@ -67,6 +73,7 @@ python3 -m unittest discover -s tests           # 테스트
    - Pn 규칙: P1, P2는 반드시 반영. P3~P5는 판단해서 반영 여부를 답글로 남긴다
    - 답글 형식: `- P3 토큰 유효시간 검증: 반영 (b7b672d)` / `- P5 UserRole 위치: 그대로 둠. 다른 도메인에서 쓰게 되면 옮김`
 7. **머지.** 내가 하라고 할 때만 한다. 방식은 **Merge commit**(squash, rebase 안 씀)
+   - `main`에 push되면 배포가 도는 레포가 있다(레포 정보 참고). 그 레포는 머지가 곧 배포다
 8. **정리.** 머지 후 연결한 이슈가 닫혔는지 확인한다. `main`으로 옮겨 pull한다. 원격, 로컬 브랜치 삭제는 물어보고 한다
 
 본문은 임시 파일에 쓰고 `--body-file`로 넘긴다.
@@ -76,6 +83,14 @@ gh issue create --title "[Feat] 프로필 항목 추출 API" --label ":sparkles:
 gh pr create --base main --title "[Feat] 프로필 항목 추출 API" --label ":sparkles: Feature" --assignee @me --body-file /tmp/pr.md
 ```
 
+급한 수정(배포된 기능이 깨졌을 때)도 이슈 → 브랜치 → PR을 거친다. 리뷰를 기다리기 어려우면 나한테 먼저 물어보고, 머지 뒤에라도 리뷰를 받는다.
+
+### Claude Action (GitHub에서 `@claude`로 부를 때)
+
+- 이 파일의 규칙이 Action 기본 지침보다 우선한다. 특히 커밋, PR, 코멘트에 `Co-authored-by`, `Generated with Claude Code` 같은 서명을 넣지 않는다
+- Action이 자동으로 만드는 `claude/issue-<번호>-<날짜>` 브랜치는 예외로 그대로 쓴다. 커밋 메시지는 이 파일의 형식을 따른다
+- Action은 PR을 직접 만들지 못하고 compare 링크만 준다. PR은 사람이 그 링크로 열고, 제목, 라벨, assignee, Development는 작업 순서 4번대로 채운다
+
 ### 브랜치
 
 | 브랜치                      | 용도                                               |
@@ -84,6 +99,7 @@ gh pr create --base main --title "[Feat] 프로필 항목 추출 API" --label ":
 | `<type>/#<이슈번호>-<설명>` | 작업 브랜치. 이슈 하나에 브랜치 하나               |
 
 - type은 대응표의 브랜치 칸을 따른다. 설명은 영문 소문자 kebab-case. 예: `feat/#12-profile-extraction`, `fix/#20-threshold-boundary`
+- 브랜치 이름의 `#`은 쉘에서 따옴표로 감싼다(`git push -u origin "feat/#12-profile-extraction"`). URL에서는 `%23`으로 쓴다
 - 이 규칙 전에 만든 브랜치(`feat/16-...`, `Feat/3-...`, `Feat-13-...`)는 이름을 바꾸지 않고 그대로 쓴다
 - 진행 중인 큰 작업 브랜치에 하위 PR을 모으는 경우(`Feat/3-fastApiServer`처럼)만 그 브랜치를 base로 쓰고, 다 끝나면 그 브랜치를 `main`으로 PR 한다
 
@@ -100,6 +116,8 @@ gh pr create --base main --title "[Feat] 프로필 항목 추출 API" --label ":
 | 테스트             | ✅ Test      | `[Test] `     | `:pencil2: Test`       | `test/#번호-설명`     | chore          |
 | 문서               | 📝 Docs      | `[Docs] `     | `:memo: Docs`          | `docs/#번호-설명`     | docs           |
 
+- `D-0`~`D-3`은 리뷰 기한 라벨이다 (`D-3` = 3일 안에 리뷰 완료). Chore 템플릿에 `D-3`이 기본으로 들어 있다. `gh`로 넘길 때는 `--label ":broom: Chore" --label "D-3"`처럼 따로 준다
+- Chore 템플릿 기본 제목은 `[Chore]`(공백 없음)이라 뒤에 공백을 넣고 쓴다
 - 라벨이 레포에 없다고 나오면 만들지 말고 알려준다
 - `claude-review` 라벨은 붙이지 않는다. 붙이면 Claude 리뷰 Action이 돌아가니 내가 요청할 때만
 
@@ -214,6 +232,8 @@ AI가 쓴 티가 나면 안 된다. 이슈, PR, 커밋, 리뷰 답글 전부에 
 - `main`에 직접 push 하지 않는다
 - 이슈 없이 코드를 작성하지 않는다. 한 PR은 한 이슈만. 범위 밖 수정이 보이면 새 이슈로 따로 제안한다
 - `.env`, API 키, AWS 자격증명, 실제 인물 프로필은 커밋하지 않는다. 새 설정값은 `.env.example`에 키 이름만
+- AWS 계정 ID, role ARN, 클러스터 정보를 코드나 문서에 새로 복사하지 않는다. 필요하면 Secret이나 워크플로우 변수로 받는다
+- 토큰, 비밀번호, 개인정보를 로그, 에러 메시지, 스크린샷, 이슈·PR 본문에 남기지 않는다
 - IDE 설정(`.idea/`, `.vscode/`), 빌드 결과물은 커밋하지 않는다
 - force push, `reset --hard`, 브랜치 삭제는 먼저 물어본다
 - `.github/workflows`의 Claude Action 설정은 건드리지 않는다
@@ -224,3 +244,6 @@ AI가 쓴 티가 나면 안 된다. 이슈, PR, 커밋, 리뷰 답글 전부에 
 - ERD, 테이블 구조 변경
 - 외부 API 키가 필요하거나 비용이 드는 작업
 - 이슈 범위를 넘어가는 리팩토링
+- 새 의존성 추가. lock 파일은 의도한 변경만 커밋한다
+- 로그인, 토큰 저장, 권한 흐름 변경
+- 배포 설정 변경: `.github/workflows`(ci, deploy 포함), `Dockerfile`, `.dockerignore`, `k8s/`, nginx 설정
