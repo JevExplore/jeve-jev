@@ -10,12 +10,13 @@ from uuid import uuid4
 
 from jev_loop import prompts
 from jev_loop.data import load_env
+from jev_loop.growth import jev_entries
 from jev_loop.jev_client import jev_client_from_env
 from jev_loop.participation import is_approved
 from jev_loop.project_row import as_of_date, load_resources, normalize_project_row
 from jev_loop.run import quiet_dry_run
 
-from app.db import Database, decode, encode
+from app.db import Database, decode, encode, register_alias, with_rules
 from app.services.publication import rebuild_participations
 
 LOGGER = logging.getLogger(__name__)
@@ -66,7 +67,8 @@ def claim_job(db, lease_seconds=1800):
         return dict(job, lease_token=token)
 
 
-def finish_job(db, job, *, result=None, error=None):
+def finish_job(db, job, *, result=None, error=None, resources=None):
+    """결과 저장, 검토 카드, 참여 재계산. resources가 있으면 Jev 0.95 이상 표기를 사전에 등록한다."""
     with db.transaction() as connection:
         update = connection.execute(
             """UPDATE row_jobs SET status = ?, error = ?, lease_token = NULL, lease_until = NULL
@@ -87,33 +89,43 @@ def finish_job(db, job, *, result=None, error=None):
             ((job["row_id"], job["revision"], branch) for branch, value in result["branches"].items()
              if value["issues"]),
         )
+        if resources is not None:
+            for kind, text, item_id in jev_entries(result):
+                register_alias(connection, resources, kind, text, item_id, "jev", row_id=job["row_id"])
         if is_approved(result):
             rebuild_participations(connection, job["person_id"])
 
 
-def process_next(db, resources, ask_jev, as_of):
+def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
+    """작업 하나. 사전은 시작 사전(resources) 위에 운영 중 등록을 얹어 쓴다 (채택 파이프라인).
+
+    strict_period=True면 참여 기간을 품는 계약이 없을 때 그 고객사 전체로 넓히지 않는다 (PROJECT_PERIOD_CONFLICT).
+    채택 파이프라인 결과(README)는 넓히는 쪽(False)으로 냈다.
+    """
     job = claim_job(db)
     if job is None:
         return False
+    with db.transaction(write=False) as connection:
+        effective = with_rules(connection, resources)
     try:
         result = normalize_project_row(
-            decode(job["raw"]), decode(job["context"]), resources, ask_jev,
-            as_of=as_of, strict_project_period=True,
+            decode(job["raw"]), decode(job["context"]), effective, ask_jev,
+            as_of=as_of, strict_project_period=strict_period,
         )
     except Exception as error:
         LOGGER.exception("정규화 작업 %s 실패", job["job_id"])
         finish_job(db, job, error=type(error).__name__)
     else:
-        finish_job(db, job, result=result)
+        finish_job(db, job, result=result, resources=resources)
     return True
 
 
-def run_normalizer(db, *, dry_run, once):
+def run_normalizer(db, *, dry_run, once, strict_period=False):
     as_of = as_of_date()
     resources = load_resources()
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
     while True:
-        if process_next(db, resources, ask_jev, as_of):
+        if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
             continue
         if once:
             return
@@ -142,6 +154,8 @@ def main():
     modes.add_argument("--sqs", action="store_true", help="SQS에서 S3 원천 변경을 받아 작업 등록")
     parser.add_argument("--lang", choices=("en", "ko"), default="en", help="Jev 지시문 언어")
     parser.add_argument("--once", action="store_true", help="현재 작업을 처리하고 종료 (SQS는 1회 조회)")
+    parser.add_argument("--strict-period", action="store_true",
+                        help="참여 기간을 품는 계약이 없으면 고객사 전체로 넓히지 않음 (PROJECT_PERIOD_CONFLICT)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     load_env()
@@ -159,7 +173,7 @@ def main():
     else:
         prompts.set_language(args.lang)
         LOGGER.info("Jev 프롬프트 %s / %s", prompts.field_version(), prompts.client_project_version())
-        run_normalizer(db, dry_run=mode == "demo", once=args.once)
+        run_normalizer(db, dry_run=mode == "demo", once=args.once, strict_period=args.strict_period)
 
 
 if __name__ == "__main__":
