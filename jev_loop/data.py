@@ -69,7 +69,12 @@ def data_dir():
 
 
 def subdir(kind):
-    """raw, master, dictionary, normalized, gold 폴더. skeleton 이름이 없으면 n_data 이름(n_raw 등)."""
+    """raw, master, dictionary, normalized, gold 폴더. skeleton 이름이 없으면 n_data 이름(n_raw 등).
+
+    사전은 JEVE_DICTIONARY_DIR로 바꿀 수 있다 (사전 누적 실험을 팀 사전 0.3.1로 다시 돌릴 때: ../before/dictionary).
+    """
+    if kind == "dictionary" and os.getenv("JEVE_DICTIONARY_DIR", "").strip():
+        return Path(os.getenv("JEVE_DICTIONARY_DIR").strip()).expanduser()
     names = SUBDIRS[kind]
     return next((data_dir() / name for name in names if (data_dir() / name).exists()), data_dir() / names[0])
 
