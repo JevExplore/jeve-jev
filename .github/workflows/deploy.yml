@@ -42,14 +42,16 @@ jobs:
           docker push "$IMAGE"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
       - name: Deploy to EKS (skala-pg / p2-3)
+        id: deploy
         run: |
           aws eks update-kubeconfig --name "${EKS_CLUSTER}" --region "${AWS_REGION}"
           kubectl -n "${K8S_NAMESPACE}" apply -f k8s/service.yaml
           sed "s|__IMAGE__|${IMAGE}|g" k8s/deployment.yaml | kubectl -n "${K8S_NAMESPACE}" apply -f -
           kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${DEPLOYMENT_NAME}" --timeout=300s
-      - name: Rollout failure diagnostics
-        if: failure()
+      - name: Rollout failure diagnostics & rollback
+        if: failure() && steps.deploy.outcome == 'failure'
         run: |
-          kubectl -n "${K8S_NAMESPACE}" get pods -l "app=${DEPLOYMENT_NAME}" -o wide
-          kubectl -n "${K8S_NAMESPACE}" describe pods -l "app=${DEPLOYMENT_NAME}" | tail -40
+          kubectl -n "${K8S_NAMESPACE}" get pods -l "app=${DEPLOYMENT_NAME}" -o wide || true
+          kubectl -n "${K8S_NAMESPACE}" describe pods -l "app=${DEPLOYMENT_NAME}" | tail -40 || true
           kubectl -n "${K8S_NAMESPACE}" logs -l "app=${DEPLOYMENT_NAME}" --tail=50 --all-containers || true
+          kubectl -n "${K8S_NAMESPACE}" rollout undo "deployment/${DEPLOYMENT_NAME}" || true

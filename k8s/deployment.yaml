@@ -8,7 +8,7 @@ metadata:
 spec:
   replicas: 1
   revisionHistoryLimit: 3
-  # SQLite 단일 쓰기 보장을 위해 Recreate 전략 사용
+  # SQLite 단일 파드 쓰기 보장을 위해 Recreate 전략 사용
   strategy:
     type: Recreate
   selector:
@@ -46,18 +46,17 @@ spec:
             - name: http
               containerPort: 8000
           env:
-            - { name: TZ,                  value: "Asia/Seoul" }
-            - { name: JEVE_API_MODE,       value: "live" }
-            - { name: JEVE_DATA_DIR,       value: "/data/n_data" }
-            - { name: JEVE_DICTIONARY_DIR, value: "/data/n_data/dictionary" }
-            - { name: JEVE_API_DB,         value: "/var/lib/jeve/fastapi.sqlite3" }
-            - { name: JEVE_API_DEMO_DB,    value: "/var/lib/jeve/fastapi-demo.sqlite3" }
+            - { name: TZ,               value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,    value: "live" }
+            - { name: JEVE_DATA_DIR,    value: "/data/n_data" }
+            - { name: JEVE_API_DB,      value: "/var/lib/jeve/fastapi.sqlite3" }
+            - { name: JEVE_API_DEMO_DB, value: "/var/lib/jeve/fastapi-demo.sqlite3" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
           resources:
-            requests: { cpu: 300m, memory: 512Mi }
-            limits:   { cpu: "1",  memory: 1Gi }
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
           startupProbe:
             httpGet: { path: /health, port: 8000 }
             periodSeconds: 5
@@ -70,6 +69,25 @@ spec:
             httpGet: { path: /health, port: 8000 }
             periodSeconds: 20
             timeoutSeconds: 3
+          volumeMounts:
+            - { name: ref-data,  mountPath: /data,         readOnly: true }
+            - { name: sqlite-db, mountPath: /var/lib/jeve }
+        - name: jeve-jev-worker
+          image: __IMAGE__
+          # SQS 미사용(SKALA 제약): SQLite 큐를 1초마다 폴링해 정규화 작업 처리
+          command: ["python", "-m", "app.workers"]
+          env:
+            - { name: TZ,               value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,    value: "live" }
+            - { name: JEVE_DATA_DIR,    value: "/data/n_data" }
+            - { name: JEVE_API_DB,      value: "/var/lib/jeve/fastapi.sqlite3" }
+            - { name: JEVE_API_DEMO_DB, value: "/var/lib/jeve/fastapi-demo.sqlite3" }
+          envFrom:
+            - configMapRef: { name: s3-config }
+            - secretRef: { name: app-secrets }
+          resources:
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
           volumeMounts:
             - { name: ref-data,  mountPath: /data,         readOnly: true }
             - { name: sqlite-db, mountPath: /var/lib/jeve }
