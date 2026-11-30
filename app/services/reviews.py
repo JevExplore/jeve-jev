@@ -48,16 +48,54 @@ def review_response(record):
     }
 
 
-def list_reviews(db, person_id, status, limit, offset):
+class InvalidCursor(ValueError):
+    pass
+
+
+def parse_cursor(cursor):
+    """'<스냅샷 최대 task_id>.<앞 페이지 마지막 task_id>' → (snapshot, after)."""
+    try:
+        snapshot, after = (int(part) for part in cursor.split("."))
+    except (AttributeError, ValueError):
+        raise InvalidCursor("cursor 형식이 다릅니다. 앞 응답의 X-Next-Cursor를 그대로 보내세요.") from None
+    if snapshot < 0 or after < 0 or after > snapshot:
+        raise InvalidCursor("cursor 값이 맞지 않습니다.")
+    return snapshot, after
+
+
+def list_reviews(db, person_id, status, limit, offset, cursor=None):
+    """카드 목록과 다음 커서. 커서를 쓰면 task_id 순으로 이어 읽는다 (#37).
+
+    첫 요청(offset 0, cursor 없음) 때의 최대 task_id를 스냅샷으로 커서에 넣는다. 그 뒤 페이지는 스냅샷 안에서
+    앞 페이지 마지막 task_id 다음부터 읽어서, 페이지 사이에 카드가 처리되거나 새로 생겨도 빠지거나 겹치지 않는다.
+    offset을 주면 예전처럼 offset으로 읽고 커서는 주지 않는다.
+    """
     with db.transaction(write=False) as connection:
+        if offset:
+            records = connection.execute(
+                REVIEW_QUERY + """
+                WHERE tasks.status = ? AND (? IS NULL OR source.person_id = ?)
+                ORDER BY tasks.task_id LIMIT ? OFFSET ?
+                """,
+                (status, person_id, person_id, limit, offset),
+            ).fetchall()
+            return [review_response(record) for record in records], None
+        if cursor is None:
+            snapshot = connection.execute("SELECT COALESCE(MAX(task_id), 0) FROM review_tasks").fetchone()[0]
+            after = 0
+        else:
+            snapshot, after = parse_cursor(cursor)
         records = connection.execute(
             REVIEW_QUERY + """
             WHERE tasks.status = ? AND (? IS NULL OR source.person_id = ?)
-            ORDER BY tasks.task_id LIMIT ? OFFSET ?
+              AND tasks.task_id > ? AND tasks.task_id <= ?
+            ORDER BY tasks.task_id LIMIT ?
             """,
-            (status, person_id, person_id, limit, offset),
+            (status, person_id, person_id, after, snapshot, limit + 1),
         ).fetchall()
-    return [review_response(record) for record in records]
+    page = [review_response(record) for record in records[:limit]]
+    next_cursor = f"{snapshot}.{page[-1]['task_id']}" if len(records) > limit else None
+    return page, next_cursor
 
 
 def open_review(db, row_id, source_revision, branch):

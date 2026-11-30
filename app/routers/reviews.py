@@ -2,7 +2,7 @@
 
 from typing import Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services import reviews
@@ -44,10 +44,20 @@ class ReviewDecision(BaseModel):
 
 
 @router.get("")
-def list_reviews(request: Request, person_id: Optional[str] = None,
+def list_reviews(request: Request, response: Response, person_id: Optional[str] = None,
                  status: Literal["open", "resolved", "changes_requested", "superseded"] = "open",
-                 limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
-    return reviews.list_reviews(request.app.state.db, person_id, status, limit, offset)
+                 limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                 cursor: Optional[str] = Query(None, max_length=50)):
+    """본문은 예전처럼 카드 배열. 다음 페이지가 있으면 헤더 X-Next-Cursor를 주고, 그 값을 cursor로 보내면 이어 읽는다."""
+    if offset and cursor:
+        raise HTTPException(status_code=422, detail="offset과 cursor는 같이 쓸 수 없습니다.")
+    try:
+        page, next_cursor = reviews.list_reviews(request.app.state.db, person_id, status, limit, offset, cursor)
+    except reviews.InvalidCursor as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if next_cursor:
+        response.headers["X-Next-Cursor"] = next_cursor
+    return page
 
 
 @router.post("")

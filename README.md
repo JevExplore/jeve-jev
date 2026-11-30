@@ -75,7 +75,7 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | `PUT /normalization/profiles/{person_id}` | 전체 프로필 접수. `202`와 작업 ID, `profile_revision`을 즉시 반환. 기존 행은 ID를 유지하고 새 행은 미사용 ID를 붙임. 빠진 행은 삭제로 처리하므로 항상 전체 배열을 보냄. `If-Match`에 마지막으로 받은 `profile_revision`(처음이면 `0`)을 넣으면 그사이 다른 저장이 있을 때 `412` (늦게 다시 온 예전 요청이 새 이력을 지우지 않게) |
 | `GET /normalization/jobs/{job_id}` | 처리 상태 확인. `POST /normalization/jobs/{job_id}/retry`는 실패한 최신 행만 다시 큐에 등록 |
 | `GET /normalization/rows/{row_id}` | 최신 원천 버전의 판정과 승인 상태 확인. 작업이 `completed`여도 User2 검토 상태일 수 있음 |
-| `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성 |
+| `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성. 목록은 `cursor`로 이어 읽음: 다음 페이지가 있으면 응답 헤더 `X-Next-Cursor`, 그 값을 다음 요청 `cursor`로 (첫 요청 때 카드까지만 보는 스냅샷이라 페이지 사이에 처리돼도 안 빠짐) |
 | `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409`. **승인 + 사전 추가**는 `register_alias: true`(걸린 표기가 여럿이면 `aliases: [{text, item_id}]`) |
 | `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`) |
 | `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |

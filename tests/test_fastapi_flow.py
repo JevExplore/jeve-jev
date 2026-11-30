@@ -396,6 +396,23 @@ class FastApiFlow(unittest.TestCase):
         refused = self.decide(card, action="approve", project_id="P1", register_alias=True)
         self.assertEqual(refused.status_code, 422)
 
+    # ------------------------------------------------------------ #37 검토 목록 커서
+    def test_cursor_pages_do_not_skip_cards_when_earlier_card_is_resolved(self):
+        rows = [dict(FIRST_ROW, row_id=f"V9999-00{n}", role="영문 약칭 확인",
+                     period=f"2024{n:02d}01 - 2024{n:02d}20") for n in (1, 2, 3)]
+        self.submit(*rows)
+        for _ in rows:
+            self.process()
+        first = self.client.get("/reviews", params={"limit": 1})
+        cursor = first.headers["X-Next-Cursor"]
+        card, = first.json()
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)   # 앞 카드가 처리됨
+        second = self.client.get("/reviews", params={"limit": 1, "cursor": cursor})
+        third = self.client.get("/reviews", params={"limit": 1, "cursor": second.headers["X-Next-Cursor"]})
+        self.assertEqual([c["row_id"] for c in second.json() + third.json()], ["V9999-002", "V9999-003"])
+        self.assertNotIn("X-Next-Cursor", third.headers)
+        self.assertEqual(self.client.get("/reviews", params={"cursor": "bad"}).status_code, 422)
+
     # ------------------------------------------------------------ #32 보안과 정합성
     def test_internal_token_is_required_except_health(self):
         with TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES, internal_token="secret")) as client:
