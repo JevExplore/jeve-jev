@@ -244,3 +244,142 @@ def decide(db, task_id, decision, get_resources):
         updated = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = ?", (task_id,)).fetchone()
     return review_response(updated)
 
+
+# ---------------------------------------------------------------- 관리자 홈 요약, 처리 내역 (#38)
+# 날짜는 한국 시간(KST, UTC+9) 기준. DB 시각은 SQLite CURRENT_TIMESTAMP(UTC)
+KST_OFFSET = "+9 hours"
+BRANCHES = ("client_project", "tech", "role")
+
+
+def confidence_band(card):
+    """카드의 걸린 항목 중 Jev가 고른 보기 확률이 가장 높은 값으로 나눈다. high 0.7 이상, medium 0.5~0.7, low 그 밖."""
+    best = max(((issue.get("picked") or {}).get("prob") or 0 for issue in card["issues"]), default=0)
+    return "high" if best >= 0.7 else "medium" if best >= 0.5 else "low"
+
+
+def dashboard_summary(db, top=10):
+    with db.transaction(write=False) as connection:
+        latest = connection.execute(
+            """SELECT source.row_id, source.revision, results.result IS NOT NULL AS judged
+               FROM source_rows AS source
+               LEFT JOIN row_results AS results USING (row_id, revision)
+               WHERE source.active = 1"""
+        ).fetchall()
+        tasks = connection.execute(
+            """SELECT tasks.row_id, tasks.revision, tasks.branch, tasks.status, tasks.created_at, results.result
+               FROM review_tasks AS tasks
+               JOIN source_rows AS source USING (row_id, revision)
+               JOIN row_results AS results USING (row_id, revision)
+               WHERE source.active = 1"""
+        ).fetchall()
+        oldest = connection.execute(
+            f"""SELECT CAST(julianday(datetime('now', '{KST_OFFSET}')) - julianday(datetime(MIN(tasks.created_at), '{KST_OFFSET}'))
+                       AS INTEGER) AS days
+                FROM review_tasks AS tasks JOIN source_rows AS source USING (row_id, revision)
+                WHERE source.active = 1 AND tasks.status IN ('open', 'changes_requested')"""
+        ).fetchone()["days"]
+        daily = connection.execute(
+            f"""SELECT date(created_at, '{KST_OFFSET}') AS day, COUNT(*) AS approved FROM decision_log
+                WHERE action = 'approve' AND date(created_at, '{KST_OFFSET}') >= date('now', '{KST_OFFSET}', '-6 days')
+                GROUP BY day"""
+        ).fetchall()
+    by_row = {}
+    for task in tasks:
+        by_row.setdefault((task["row_id"], task["revision"]), []).append(task["status"])
+    rows = {"total": len(latest), "in_progress": 0, "auto": 0, "reviewed": 0, "pending": 0}
+    for row in latest:
+        statuses = by_row.get((row["row_id"], row["revision"]))
+        if not row["judged"]:
+            rows["in_progress"] += 1
+        elif not statuses:
+            rows["auto"] += 1
+        elif any(status in ("open", "changes_requested") for status in statuses):
+            rows["pending"] += 1
+        else:
+            rows["reviewed"] += 1
+    pending_by_branch, bands, notations = dict.fromkeys(BRANCHES, 0), {"high": 0, "medium": 0, "low": 0}, {}
+    for task in tasks:
+        if task["status"] not in ("open", "changes_requested"):
+            continue
+        card = decode(task["result"])["branches"][task["branch"]]
+        pending_by_branch[task["branch"]] += 1
+        bands[confidence_band(card)] += 1
+        for issue in card["issues"]:
+            target = issue.get("target")
+            if target:
+                key = (task["branch"], target)
+                notations[key] = notations.get(key, 0) + 1
+    days = {row["day"]: row["approved"] for row in daily}
+    import datetime
+    today = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)).date()
+    recent = [{"date": (today - datetime.timedelta(days=offset)).isoformat(),
+               "approved": days.get((today - datetime.timedelta(days=offset)).isoformat(), 0)} for offset in range(6, -1, -1)]
+    repeated = sorted(notations.items(), key=lambda item: (-item[1], item[0]))[:top]
+    return {"timezone": "Asia/Seoul", "rows": rows, "pending_by_branch": pending_by_branch, "confidence_bands": bands,
+            "oldest_waiting_days": oldest, "daily_approvals": recent,
+            "repeated_notations": [{"branch": branch, "text": text, "count": count} for (branch, text), count in repeated]}
+
+
+def _names(resources, branch, codes):
+    if branch == "client_project":
+        masters = resources["client_project"]["masters"]
+        names = {**masters["client_name"], **{pid: p["name"] for pid, p in masters["project_by_id"].items()}}
+    else:
+        names = {item_id: name for item_id, _, name in resources[branch]["catalog"].values()}
+    return [{"id": code, "name": names.get(code)} for code in codes]
+
+
+def list_changes(db, get_resources, limit=50, before=None):
+    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록과 막음(dictionary). 최신 순, before 커서로 이어 읽음.
+
+    커서는 앞 페이지 마지막 항목의 cursor 값('<시각>|<id>'). 시각이 같으면 id 순.
+    """
+    resources = get_resources()
+    events = []
+    with db.transaction(write=False) as connection:
+        for log in connection.execute(
+            """SELECT log.decision_id, log.action, log.actor, log.detail, log.created_at, tasks.branch, tasks.row_id,
+                      source.person_id
+               FROM decision_log AS log JOIN review_tasks AS tasks USING (task_id)
+               JOIN source_rows AS source ON source.row_id = tasks.row_id AND source.revision = tasks.revision"""):
+            detail = decode(log["detail"])
+            codes = detail.get("item_ids") or [code for code in (detail.get("project_id"), detail.get("client_id")) if code]
+            previous = detail.get("previous_card") or {}
+            events.append({"id": f"review:{log['decision_id']}", "at": log["created_at"], "branch": log["branch"],
+                           "source": "review", "action": log["action"], "target": previous.get("raw") or ", ".join(
+                               issue.get("target") for issue in previous.get("issues", []) if issue.get("target")),
+                           "results": _names(resources, log["branch"], codes), "actor": log["actor"],
+                           "row_id": log["row_id"], "person_id": log["person_id"], "note": detail.get("note")})
+        for row in connection.execute(
+            """SELECT results.row_id, results.person_id, results.result, results.created_at FROM row_results AS results
+               JOIN source_rows AS source USING (row_id, revision) WHERE source.active = 1 AND results.created_at IS NOT NULL"""):
+            result = decode(row["result"])
+            for branch in BRANCHES:
+                card = result["branches"].get(branch)
+                if not card or card.get("issues"):
+                    continue
+                if branch == "client_project":
+                    codes = [code for code in (card.get("project_id"), card.get("client_id")) if code]
+                    target = None
+                else:
+                    codes, target = [item["id"] for item in card["confirmed"]], card.get("raw")
+                events.append({"id": f"auto:{row['row_id']}:{branch}", "at": row["created_at"], "branch": branch,
+                               "source": "auto", "action": "auto_confirm", "target": target,
+                               "results": _names(resources, branch, codes), "actor": None,
+                               "row_id": row["row_id"], "person_id": row["person_id"], "note": None})
+        for rule in connection.execute("SELECT * FROM dictionary_rules"):
+            branch = {"client": "client_project"}.get(rule["kind"], rule["kind"])
+            events.append({"id": f"dictionary:{rule['rule_id']}", "at": rule["created_at"], "branch": branch,
+                           "source": "dictionary", "action": "alias_add" if rule["status"] == "active" else "alias_block",
+                           "target": rule["alias_key"],
+                           "results": _names(resources, branch, [rule["item_id"]] if rule["item_id"] else []),
+                           "actor": rule["actor"] or rule["origin"], "row_id": rule["row_id"], "person_id": None,
+                           "note": rule["reason"]})
+    for event in events:
+        event["cursor"] = f"{event['at']}|{event['id']}"
+    events.sort(key=lambda event: (event["at"] or "", event["id"]), reverse=True)
+    if before:
+        at, _, ident = before.partition("|")
+        events = [event for event in events if (event["at"] or "", event["id"]) < (at, ident)]
+    page = events[:limit]
+    return {"changes": page, "next_before": page[-1]["cursor"] if len(events) > limit else None}
