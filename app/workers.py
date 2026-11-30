@@ -80,12 +80,12 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
         if update.rowcount != 1 or error:
             return
         connection.execute(
-            "INSERT INTO row_results (row_id, revision, person_id, result) VALUES (?, ?, ?, ?)",
+            "INSERT INTO row_results (row_id, revision, person_id, result, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
             (job["row_id"], job["revision"], job["person_id"], encode(result)),
         )
         connection.executemany(
-            """INSERT INTO review_tasks (row_id, revision, branch, status)
-               VALUES (?, ?, ?, 'open')""",
+            """INSERT INTO review_tasks (row_id, revision, branch, status, created_at)
+               VALUES (?, ?, ?, 'open', CURRENT_TIMESTAMP)""",
             ((job["row_id"], job["revision"], branch) for branch, value in result["branches"].items()
              if value["issues"]),
         )

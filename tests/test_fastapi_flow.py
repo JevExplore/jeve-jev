@@ -396,6 +396,40 @@ class FastApiFlow(unittest.TestCase):
         refused = self.decide(card, action="approve", project_id="P1", register_alias=True)
         self.assertEqual(refused.status_code, 422)
 
+    # ------------------------------------------------------------ #38 관리자 홈 요약, 처리 내역, 사전
+    def test_dashboard_summary_and_changes(self):
+        self.submit(FIRST_ROW, dict(SECOND_ROW, role="영문 약칭 확인"))
+        self.process()
+        self.process()
+        summary = self.client.get("/dashboard/summary").json()
+        self.assertEqual(summary["rows"], {"total": 2, "in_progress": 0, "auto": 1, "reviewed": 0, "pending": 1})
+        self.assertEqual(summary["pending_by_branch"], {"client_project": 0, "tech": 0, "role": 1})
+        self.assertEqual(summary["repeated_notations"], [{"branch": "role", "text": "영문 약칭 확인", "count": 1}])
+        self.assertEqual(len(summary["daily_approvals"]), 7)
+        self.assertEqual(summary["oldest_waiting_days"], 0)
+
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"], register_alias=True).status_code, 200)
+        summary = self.client.get("/dashboard/summary").json()
+        self.assertEqual((summary["rows"]["reviewed"], summary["rows"]["pending"]), (1, 0))
+        self.assertEqual(summary["daily_approvals"][-1]["approved"], 1)
+
+        changes = self.client.get("/changes", params={"limit": 50}).json()["changes"]
+        sources = {(c["source"], c["action"]) for c in changes}
+        self.assertTrue({("review", "approve"), ("dictionary", "alias_add"), ("auto", "auto_confirm")} <= sources)
+        review = next(c for c in changes if c["source"] == "review")
+        self.assertEqual((review["actor"], review["results"]), ("reviewer", [{"id": "R0003", "name": "개발자"}]))
+        first = self.client.get("/changes", params={"limit": 1}).json()
+        rest = self.client.get("/changes", params={"limit": 50, "before": first["next_before"]}).json()["changes"]
+        self.assertEqual(len(first["changes"]) + len(rest), len(changes))
+
+    def test_dictionary_listing_can_include_starting_dictionary(self):
+        only_runtime = self.client.get("/normalization/dictionary").json()["rules"]
+        with_base = self.client.get("/normalization/dictionary", params={"include_base": "true"}).json()["rules"]
+        self.assertEqual(only_runtime, [])
+        self.assertIn({"kind": "role", "alias_key": "pm", "item_id": "R0001", "origin": "baseline"},
+                      [{k: r[k] for k in ("kind", "alias_key", "item_id", "origin")} for r in with_base])
+
     # ------------------------------------------------------------ #37 검토 목록 커서
     def test_cursor_pages_do_not_skip_cards_when_earlier_card_is_resolved(self):
         rows = [dict(FIRST_ROW, row_id=f"V9999-00{n}", role="영문 약칭 확인",

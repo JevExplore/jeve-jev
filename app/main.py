@@ -12,7 +12,7 @@ from jev_loop.data import load_env
 from jev_loop.project_row import load_resources
 
 from app.routers.normalization import router as normalization_router
-from app.routers.reviews import router as reviews_router
+from app.routers.reviews import admin_router, router as reviews_router
 from app.workers import database_from_env
 
 LOGGER = logging.getLogger(__name__)
@@ -52,6 +52,7 @@ def create_app(db=None, get_resources=load_resources, internal_token=None):
 
     application.include_router(normalization_router)
     application.include_router(reviews_router)
+    application.include_router(admin_router)
 
     @application.get("/health")
     def health():

@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS row_results (
     revision INTEGER NOT NULL,
     person_id TEXT NOT NULL REFERENCES profiles(person_id),
     result TEXT NOT NULL,
+    created_at TEXT,
     PRIMARY KEY (row_id, revision),
     FOREIGN KEY (row_id, revision) REFERENCES source_rows(row_id, revision)
 );
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS review_tasks (
     branch TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'changes_requested', 'superseded')),
     decision_revision INTEGER NOT NULL DEFAULT 1 CHECK (decision_revision > 0),
+    created_at TEXT,
     UNIQUE (row_id, revision, branch),
     FOREIGN KEY (row_id, revision) REFERENCES source_rows(row_id, revision)
 );
@@ -146,6 +148,11 @@ class Database:
                     # Legacy events have no stored grouping, so each becomes a one-event batch.
                     connection.execute("UPDATE outbox SET batch_id = event_id")
                 connection.execute("CREATE INDEX IF NOT EXISTS outbox_batch_idx ON outbox(batch_id, event_id)")
+                for table in ("row_results", "review_tasks"):   # 예전 DB: 생성 시각 칸이 없었음 (#38 대기 일수, 처리 내역)
+                    columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                    if "created_at" not in columns:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN created_at TEXT")
+
                 profile_columns = {row["name"] for row in connection.execute("PRAGMA table_info(profiles)")}
                 if "profile_revision" not in profile_columns:   # 예전 DB: 프로필 버전 칸이 없었음
                     connection.execute("ALTER TABLE profiles ADD COLUMN profile_revision INTEGER NOT NULL DEFAULT 0")

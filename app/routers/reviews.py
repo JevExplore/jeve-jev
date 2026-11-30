@@ -80,3 +80,20 @@ def decide(request: Request, task_id: int, decision: ReviewDecision):
         raise HTTPException(status_code=409, detail=str(error)) from error
     except reviews.InvalidDecision as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+# 관리자 홈 요약, 처리 내역 (#38). server가 /api/v1/admin/dashboard, /api/v1/admin/changes로 중계
+admin_router = APIRouter(tags=["admin"])
+
+
+@admin_router.get("/dashboard/summary")
+def dashboard_summary(request: Request, top: int = Query(10, ge=1, le=50)):
+    """정규화 진행(행 수), 갈래별 대기, 확신도 구간, 가장 오래 기다린 일수, 최근 7일 승인 수(KST), 반복해서 걸린 표기."""
+    return reviews.dashboard_summary(request.app.state.db, top)
+
+
+@admin_router.get("/changes")
+def list_changes(request: Request, limit: int = Query(50, ge=1, le=200),
+                 before: Optional[str] = Query(None, max_length=100)):
+    """처리 내역 최신 순. 다음 페이지는 응답 next_before를 before로."""
+    return reviews.list_changes(request.app.state.db, request.app.state.get_resources, limit, before)
