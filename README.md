@@ -77,7 +77,9 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | `GET /normalization/rows/{row_id}` | 최신 원천 버전의 판정과 승인 상태 확인. 작업이 `completed`여도 User2 검토 상태일 수 있음 |
 | `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성 |
 | `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409`. **승인 + 사전 추가**는 `register_alias: true`(걸린 표기가 여럿이면 `aliases: [{text, item_id}]`) |
-| `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`) |
+| `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`). `include_base=true`면 시작 사전 0.4.0 표기도 출처 `baseline`으로 같이 |
+| `GET /dashboard/summary` | 관리자 홈 요약: 행 수(전체, 처리 중, 자동 확정, 검토 완료, 검토 대기), 갈래별 대기, 확신도 구간(high 0.7 이상, medium 0.5~0.7, low), 가장 오래 기다린 일수, 최근 7일 승인 수(KST), 반복해서 걸린 표기 상위 `top`개 |
+| `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`). 다음 페이지는 응답 `next_before`를 `before`로 |
 | `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
 | `GET /normalization/outbox/batches?after=0` | GraphDB 전달 배치 조회. 한 번의 재계산에서 나온 참여 삭제와 추가를 함께 반환 |
 | `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
