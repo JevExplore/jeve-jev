@@ -109,8 +109,21 @@ def get_outbox_batches(request: Request, after: int = Query(0, ge=0), limit: int
 
 
 @router.get("/dictionary")
-def list_dictionary_rules(request: Request, kind: str | None = None, status: str | None = None):
-    """운영 중 사전에 더하거나 막은 표기 (시작 사전 n_data/dictionary 0.4.0 위에 얹힌 것)."""
+def list_dictionary_rules(request: Request, kind: str | None = None, status: str | None = None,
+                          include_base: bool = False):
+    """운영 중 사전에 더하거나 막은 표기 (시작 사전 n_data/dictionary 0.4.0 위에 얹힌 것).
+
+    include_base=true면 시작 사전 0.4.0의 확정 표기도 origin 'baseline'으로 같이 준다 (#38).
+    """
+    base = []
+    if include_base:
+        resources = request.app.state.get_resources()
+        for name, branch in (("client", "client_project"), ("tech", "tech"), ("role", "role")):
+            if kind in (None, name) and status in (None, "active"):
+                base += [{"rule_id": None, "kind": name, "alias_key": key, "item_id": item_id, "origin": "baseline",
+                          "status": "active", "row_id": None, "task_id": None, "actor": None, "reason": None,
+                          "created_at": None}
+                         for key, item_id in sorted((resources[branch]["dictionary"] or {}).items())]
     with request.app.state.db.transaction(write=False) as connection:
         rules = connection.execute(
             """SELECT rule_id, kind, alias_key, item_id, origin, status, row_id, task_id, actor, reason, created_at
@@ -118,4 +131,4 @@ def list_dictionary_rules(request: Request, kind: str | None = None, status: str
                ORDER BY rule_id""",
             (kind, kind, status, status),
         ).fetchall()
-    return {"rules": [dict(rule) for rule in rules]}
+    return {"rules": base + [dict(rule) for rule in rules]}
