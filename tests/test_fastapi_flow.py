@@ -429,3 +429,51 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(only_runtime, [])
         self.assertIn({"kind": "role", "alias_key": "pm", "item_id": "R0001", "origin": "baseline"},
                       [{k: r[k] for k in ("kind", "alias_key", "item_id", "origin")} for r in with_base])
+
+    # ------------------------------------------------------------ #37 검토 목록 커서
+    def test_cursor_pages_do_not_skip_cards_when_earlier_card_is_resolved(self):
+        rows = [dict(FIRST_ROW, row_id=f"V9999-00{n}", role="영문 약칭 확인",
+                     period=f"2024{n:02d}01 - 2024{n:02d}20") for n in (1, 2, 3)]
+        self.submit(*rows)
+        for _ in rows:
+            self.process()
+        first = self.client.get("/reviews", params={"limit": 1})
+        cursor = first.headers["X-Next-Cursor"]
+        card, = first.json()
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)   # 앞 카드가 처리됨
+        second = self.client.get("/reviews", params={"limit": 1, "cursor": cursor})
+        third = self.client.get("/reviews", params={"limit": 1, "cursor": second.headers["X-Next-Cursor"]})
+        self.assertEqual([c["row_id"] for c in second.json() + third.json()], ["V9999-002", "V9999-003"])
+        self.assertNotIn("X-Next-Cursor", third.headers)
+        self.assertEqual(self.client.get("/reviews", params={"cursor": "bad"}).status_code, 422)
+
+    # ------------------------------------------------------------ #32 보안과 정합성
+    def test_internal_token_is_required_except_health(self):
+        with TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES, internal_token="secret")) as client:
+            self.assertEqual(client.get("/health").status_code, 200)
+            self.assertEqual(client.get("/reviews").status_code, 401)
+            self.assertEqual(client.get("/reviews", headers={"X-Internal-Token": "wrong"}).status_code, 401)
+            self.assertEqual(client.get("/reviews", headers={"X-Internal-Token": "secret"}).status_code, 200)
+
+    def test_late_retry_of_an_old_profile_cannot_delete_newer_rows(self):
+        first = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW), headers={"If-Match": "0"})
+        self.assertEqual(first.json()["profile_revision"], 1)
+        second = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW, SECOND_ROW), headers={"If-Match": "1"})
+        self.assertEqual(second.json()["profile_revision"], 2)
+        late = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW), headers={"If-Match": "0"})   # 첫 요청이 늦게 다시 옴
+        self.assertEqual(late.status_code, 412)
+        self.assertEqual(self.client.get("/normalization/rows/V9999-002").status_code, 200)
+        unchanged = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW, SECOND_ROW), headers={"If-Match": "2"})
+        self.assertEqual(unchanged.json()["profile_revision"], 2)   # 바뀐 게 없으면 버전도 그대로
+
+    def test_context_required_notation_in_starting_dictionary_is_not_registered(self):
+        resources = {**RESOURCES, "role": {**RESOURCES["role"], "excluded": {"영문 약칭 확인"}}}
+        with TestClient(create_app(db=self.db, get_resources=lambda: resources)) as client:
+            self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+            self.process()
+            card, = client.get("/reviews").json()
+            refused = client.post(f"/reviews/{card['task_id']}/decision", json={
+                "decision_revision": card["decision_revision"], "actor": "reviewer", "action": "approve",
+                "item_ids": ["R0003"], "register_alias": True})
+            self.assertEqual(refused.status_code, 409)
+            self.assertEqual(client.get("/normalization/dictionary").json()["rules"], [])

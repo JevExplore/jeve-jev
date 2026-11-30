@@ -1,12 +1,14 @@
 """원천 프로필 접수, 작업 상태와 확정 결과 조회."""
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from typing import Optional
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 
 from jev_loop.participation import is_approved
 
 from app.db import decode
 from app.schemas import IngestResult, JobStatus, ProfileSnapshot
-from app.services.normalization import SourceConflict, ingest_profile
+from app.services.normalization import ProfileRevisionConflict, SourceConflict, ingest_profile
 from app.services.publication import get_evidence, list_batches, list_events, list_participations
 
 router = APIRouter(prefix="/normalization", tags=["normalization"])
@@ -15,12 +17,24 @@ JOB_COLUMNS = "job_id, row_id, revision, status, error"
 
 
 @router.put("/profiles/{person_id}", status_code=status.HTTP_202_ACCEPTED, response_model=IngestResult)
-def submit_profile(person_id: str, snapshot: ProfileSnapshot, request: Request):
-    """개발 환경에서 한 사람의 전체 프로필을 등록한다. 실제 S3는 SQS 워커가 읽는다."""
+def submit_profile(person_id: str, snapshot: ProfileSnapshot, request: Request,
+                   if_match: Optional[str] = Header(default=None)):
+    """한 사람의 전체 프로필을 등록한다. 실제 S3는 SQS 워커가 읽는다.
+
+    If-Match에 마지막으로 받은 profile_revision(처음이면 0)을 넣으면, 그사이 다른 저장이 있었을 때 412로 막는다.
+    """
     if person_id != snapshot.person_id:
         raise HTTPException(422, "URL과 프로필의 person_id가 다릅니다.")
+    expected = None
+    if if_match is not None:
+        value = if_match.strip().strip('"')
+        if not value.isdigit():
+            raise HTTPException(422, "If-Match에는 profile_revision 숫자를 넣으세요.")
+        expected = int(value)
     try:
-        return ingest_profile(request.app.state.db, snapshot.model_dump(mode="json"))
+        return ingest_profile(request.app.state.db, snapshot.model_dump(mode="json"), expected_revision=expected)
+    except ProfileRevisionConflict as error:
+        raise HTTPException(412, str(error)) from error
     except SourceConflict as error:
         raise HTTPException(409, str(error)) from error
     except ValueError as error:
