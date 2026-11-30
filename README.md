@@ -72,7 +72,7 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | 요청 | 설명 |
 |---|---|
 | `GET /docs` | API와 요청 형식을 확인하고 로컬에서 테스트 |
-| `PUT /normalization/profiles/{person_id}` | 개발용 전체 프로필 접수. `202`와 작업 ID를 즉시 반환. 기존 행은 ID를 유지하고 새 행은 미사용 ID를 붙임. 빠진 행은 삭제로 처리하므로 항상 전체 배열을 보냄 |
+| `PUT /normalization/profiles/{person_id}` | 전체 프로필 접수. `202`와 작업 ID, `profile_revision`을 즉시 반환. 기존 행은 ID를 유지하고 새 행은 미사용 ID를 붙임. 빠진 행은 삭제로 처리하므로 항상 전체 배열을 보냄. `If-Match`에 마지막으로 받은 `profile_revision`(처음이면 `0`)을 넣으면 그사이 다른 저장이 있을 때 `412` (늦게 다시 온 예전 요청이 새 이력을 지우지 않게) |
 | `GET /normalization/jobs/{job_id}` | 처리 상태 확인. `POST /normalization/jobs/{job_id}/retry`는 실패한 최신 행만 다시 큐에 등록 |
 | `GET /normalization/rows/{row_id}` | 최신 원천 버전의 판정과 승인 상태 확인. 작업이 `completed`여도 User2 검토 상태일 수 있음 |
 | `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성 |
@@ -101,6 +101,8 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
 ### S3에 연결할 때
 
 버전 관리를 켠 S3 버킷의 원천 접두사에 `s3:ObjectCreated:*` 알림을 설정하고 표준 SQS를 연결한다. `JEVE_RAW_BUCKET`, `JEVE_RAW_PREFIX`, `JEVE_SQS_URL`을 지정한 뒤 `JEVE_API_MODE=live python -m app.workers --sqs`로 수신 워커를 실행한다. 같은 DB를 보는 별도 정규화 워커가 작업을 이어받는다. S3 원천 파일의 실제 편집과 최초 일괄 업로드는 원천 시스템 쪽에서 수행한다. 버전 알림을 중복 수신해도 한 번만 등록하고 뒤늦게 도착한 이전 버전은 건너뛴다. DB 저장 뒤 SQS 메시지를 확인 처리한다. 전체 S3 객체 삭제 이벤트는 이 브랜치의 접수 범위 밖이며, 프로필에서 이력 한 건을 빼고 저장하면 해당 이력의 삭제를 처리한다.
+
+**내부 호출 토큰.** 환경변수 `INTERNAL_API_TOKEN`(Spring과 같은 값)이 있으면 `/health` 말고는 `X-Internal-Token`이 같아야 받고, 다르면 `401`이다. 검토 결정의 `actor`는 이 토큰을 가진 Spring이 로그인한 계정으로 넣은 값이다. 값이 없으면(로컬 개발) 확인하지 않고 경고만 남긴다.
 
 운영 연결에는 RDS PostgreSQL 마이그레이션, Spring Boot 인증과 내부 API 연결, SQS와 IAM 설정, Neo4j 소비자가 필요하다. 현재 API는 로컬 통합용으로 실행한다. 실제 AWS와 Neo4j를 붙이기 전에는 [통합 검증 순서](DESIGN.md#통합-검증-순서)를 따른다. 초기 로컬 실험에서 만든 SQLite 파일을 재사용한다면 과거 단일 이벤트에는 구간 버전이 빠질 수 있으므로, 최신 계약으로 시연할 때는 새 데모 DB에 원천을 접수한다.
 
