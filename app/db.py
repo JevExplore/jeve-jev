@@ -215,6 +215,10 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
         if user2:
             raise AliasConflict(f"'{text}'는 행마다 뜻이 달라 사전에 넣지 않는 표기입니다. 승인만 하세요.")
         return "skipped"
+    if key in resources[DICTIONARY_BRANCH[kind]].get("excluded", ()):   # 시작 사전의 문맥 표기, 두 코드 표기
+        if user2:
+            raise AliasConflict(f"'{text}'는 시작 사전에서 문맥이 있어야 정하는 표기라 사전에 넣지 않습니다. 승인만 하세요.")
+        return "skipped"
     base = base_dictionary(resources, kind)
     if key in base:
         if base[key] == item_id:

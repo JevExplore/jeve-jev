@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import PROMPT_VERSION, prompts
 from .client_project import load_client_project_masters, normalize_client_project
-from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, parse_duration, parse_period, \
+from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, load_dictionary_excluded, \
+    parse_duration, parse_period, \
     to_date
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD, normalize_field
 
@@ -109,10 +110,12 @@ def load_resources(branches=BRANCHES, use_dictionary=True):
     for branch in branches:
         path = dictionary_path("client" if branch == CLIENT_PROJECT else branch)
         dictionary = load_dictionary(path) if use_dictionary and path.exists() else None
+        excluded = load_dictionary_excluded(path) if use_dictionary and path.exists() else set()
         if branch == CLIENT_PROJECT:
-            resources[branch] = {"masters": load_client_project_masters(), "dictionary": dictionary}
+            resources[branch] = {"masters": load_client_project_masters(), "dictionary": dictionary,
+                                 "excluded": excluded}
         else:
-            resources[branch] = {"catalog": load_catalog(branch), "dictionary": dictionary}
+            resources[branch] = {"catalog": load_catalog(branch), "dictionary": dictionary, "excluded": excluded}
     return resources
 
 
