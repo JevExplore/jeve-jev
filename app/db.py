@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     context TEXT NOT NULL,
     source_key TEXT,
     source_version TEXT,
-    source_sequencer TEXT
+    source_sequencer TEXT,
+    profile_revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS profiles_source_idx ON profiles(source_key);
 
@@ -145,6 +146,9 @@ class Database:
                     # Legacy events have no stored grouping, so each becomes a one-event batch.
                     connection.execute("UPDATE outbox SET batch_id = event_id")
                 connection.execute("CREATE INDEX IF NOT EXISTS outbox_batch_idx ON outbox(batch_id, event_id)")
+                profile_columns = {row["name"] for row in connection.execute("PRAGMA table_info(profiles)")}
+                if "profile_revision" not in profile_columns:   # 예전 DB: 프로필 버전 칸이 없었음
+                    connection.execute("ALTER TABLE profiles ADD COLUMN profile_revision INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def transaction(self, *, write=True):
@@ -210,6 +214,10 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
     if (kind, key) in NEVER_REGISTER:
         if user2:
             raise AliasConflict(f"'{text}'는 행마다 뜻이 달라 사전에 넣지 않는 표기입니다. 승인만 하세요.")
+        return "skipped"
+    if key in resources[DICTIONARY_BRANCH[kind]].get("excluded", ()):   # 시작 사전의 문맥 표기, 두 코드 표기
+        if user2:
+            raise AliasConflict(f"'{text}'는 시작 사전에서 문맥이 있어야 정하는 표기라 사전에 넣지 않습니다. 승인만 하세요.")
         return "skipped"
     base = base_dictionary(resources, kind)
     if key in base:
