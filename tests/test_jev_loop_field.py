@@ -156,6 +156,12 @@ class Loop(unittest.TestCase):
         self.assertEqual(jev.calls[1]["state"]["이미_고른_기술"], ["인프라 모니터링"])
         self.assertIn(UNSURE, jev.calls[1]["questions"]["next"]["criteria"])   # J2 그대로
 
+    def test_loop_pick_just_below_threshold_is_not_confirmed_after_rounding(self):
+        jev = FakeJev(loop_answer("S0099 인프라 모니터링", 0.8499), loop_answer(NO_MORE))
+        output = normalize_field("모니터링/", CATALOG, jev, {})
+        self.assertEqual(output["confirmed"], [])            # 표시용 prob는 0.85로 반올림되지만 확정은 원래 값으로
+        self.assertEqual(reasons(output), ["LOW_PROB"])
+
     def test_low_no_more_is_end_low(self):
         jev = FakeJev(loop_answer("S0041 Java"), loop_answer(NO_MORE, 0.4, {"S0080 X": 0.2}))
         output = normalize_field("java/WAS 튜닝", CATALOG, jev, {})
