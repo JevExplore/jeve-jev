@@ -19,6 +19,7 @@ class IngestResult(BaseModel):
     unchanged_count: int
     job_ids: List[int]
     ignored_stale: bool
+    profile_revision: Optional[int] = None   # 다음 PUT의 If-Match에 넣을 값
 
 
 class JobStatus(BaseModel):

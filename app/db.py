@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     context TEXT NOT NULL,
     source_key TEXT,
     source_version TEXT,
-    source_sequencer TEXT
+    source_sequencer TEXT,
+    profile_revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS profiles_source_idx ON profiles(source_key);
 
@@ -145,6 +146,9 @@ class Database:
                     # Legacy events have no stored grouping, so each becomes a one-event batch.
                     connection.execute("UPDATE outbox SET batch_id = event_id")
                 connection.execute("CREATE INDEX IF NOT EXISTS outbox_batch_idx ON outbox(batch_id, event_id)")
+                profile_columns = {row["name"] for row in connection.execute("PRAGMA table_info(profiles)")}
+                if "profile_revision" not in profile_columns:   # 예전 DB: 프로필 버전 칸이 없었음
+                    connection.execute("ALTER TABLE profiles ADD COLUMN profile_revision INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def transaction(self, *, write=True):
