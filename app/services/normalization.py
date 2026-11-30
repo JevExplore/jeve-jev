@@ -115,8 +115,17 @@ def _replace_row(conn, person_id, row_id, previous, raw, context, source_key, so
     return job.lastrowid
 
 
-def ingest_profile(db, profile, *, source_key=None, source_version=None, source_sequencer=None):
-    """Persist a full profile snapshot, including deletions, in one transaction."""
+class ProfileRevisionConflict(ValueError):
+    """If-Match로 보낸 프로필 버전이 지금과 다름 (늦게 다시 온 예전 요청). 412로 돌려준다."""
+
+
+def ingest_profile(db, profile, *, source_key=None, source_version=None, source_sequencer=None,
+                   expected_revision=None):
+    """Persist a full profile snapshot, including deletions, in one transaction.
+
+    expected_revision(If-Match)을 주면 지금 프로필 버전과 같을 때만 반영한다. 001 → 001,002 저장 뒤
+    첫 요청이 늦게 다시 와도 002를 지우지 않게 하려는 것. 처음 접수하는 사람은 0이다.
+    """
     _validate_source_revision(source_key, source_version, source_sequencer)
 
     with db.transaction() as conn:
@@ -125,6 +134,11 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
             return _summary(owner["person_id"], ignored_stale=True)
 
         person_id, rows = _profile_rows(profile)
+        current = conn.execute("SELECT profile_revision FROM profiles WHERE person_id = ?", (person_id,)).fetchone()
+        current_revision = current["profile_revision"] if current is not None else 0
+        if expected_revision is not None and expected_revision != current_revision:
+            raise ProfileRevisionConflict(
+                f"프로필 버전이 다릅니다 (보낸 값 {expected_revision}, 지금 {current_revision}). 최신 프로필로 다시 보내세요.")
         context = _row_context(profile)
         profile_context = encode({key: value for key, value in profile.items() if key != "project"})
         summary = _summary(person_id)
@@ -164,4 +178,7 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
                 summary["removed_row_ids"].append(row_id)
         if summary["removed_row_ids"]:
             rebuild_participations(conn, person_id)
+        revision = current_revision + (1 if summary["changed_row_ids"] or summary["removed_row_ids"] else 0)
+        conn.execute("UPDATE profiles SET profile_revision = ? WHERE person_id = ?", (revision, person_id))
+        summary["profile_revision"] = revision
     return summary

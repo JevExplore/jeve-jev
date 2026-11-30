@@ -395,3 +395,34 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(card["branch"], "client_project")
         refused = self.decide(card, action="approve", project_id="P1", register_alias=True)
         self.assertEqual(refused.status_code, 422)
+
+    # ------------------------------------------------------------ #32 보안과 정합성
+    def test_internal_token_is_required_except_health(self):
+        with TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES, internal_token="secret")) as client:
+            self.assertEqual(client.get("/health").status_code, 200)
+            self.assertEqual(client.get("/reviews").status_code, 401)
+            self.assertEqual(client.get("/reviews", headers={"X-Internal-Token": "wrong"}).status_code, 401)
+            self.assertEqual(client.get("/reviews", headers={"X-Internal-Token": "secret"}).status_code, 200)
+
+    def test_late_retry_of_an_old_profile_cannot_delete_newer_rows(self):
+        first = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW), headers={"If-Match": "0"})
+        self.assertEqual(first.json()["profile_revision"], 1)
+        second = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW, SECOND_ROW), headers={"If-Match": "1"})
+        self.assertEqual(second.json()["profile_revision"], 2)
+        late = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW), headers={"If-Match": "0"})   # 첫 요청이 늦게 다시 옴
+        self.assertEqual(late.status_code, 412)
+        self.assertEqual(self.client.get("/normalization/rows/V9999-002").status_code, 200)
+        unchanged = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW, SECOND_ROW), headers={"If-Match": "2"})
+        self.assertEqual(unchanged.json()["profile_revision"], 2)   # 바뀐 게 없으면 버전도 그대로
+
+    def test_context_required_notation_in_starting_dictionary_is_not_registered(self):
+        resources = {**RESOURCES, "role": {**RESOURCES["role"], "excluded": {"영문 약칭 확인"}}}
+        with TestClient(create_app(db=self.db, get_resources=lambda: resources)) as client:
+            self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+            self.process()
+            card, = client.get("/reviews").json()
+            refused = client.post(f"/reviews/{card['task_id']}/decision", json={
+                "decision_revision": card["decision_revision"], "actor": "reviewer", "action": "approve",
+                "item_ids": ["R0003"], "register_alias": True})
+            self.assertEqual(refused.status_code, 409)
+            self.assertEqual(client.get("/normalization/dictionary").json()["rules"], [])

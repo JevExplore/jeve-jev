@@ -93,7 +93,7 @@ def run_loop(raw, catalog, ask_jev, noun, threshold=DEFAULT_THRESHOLD, maximum_r
     보기를 고르면 확률과 관계없이 그 이름을 state에 넣고 보기에서 뺀다. 판단 불가에는 넣을 이름이 없어서
     J2로 계속 물으면 같은 표현에서 또 막히므로 J3로 바꾼다.
     """
-    result = {"picked": [], "issues": [], "rounds": [], "status": "round_limit"}
+    result = {"picked": [], "picked_probability": [], "issues": [], "rounds": [], "status": "round_limit"}
     remaining = dict(catalog)
     mode = "first"
     for number in range(1, maximum_rounds + 1):
@@ -133,6 +133,7 @@ def run_loop(raw, catalog, ask_jev, noun, threshold=DEFAULT_THRESHOLD, maximum_r
         item_id, _, name = remaining.pop(choice)
         entry = {"id": item_id, "name": name, "prob": round(probability, 3), "via": "jev"}
         result["picked"].append(entry)
+        result["picked_probability"].append(probability)   # 확정 판단은 반올림 전 값으로 (0.8499는 0.85가 아님)
         if probability < threshold:
             result["issues"].append(make_issue("LOW_PROB", raw, answer, catalog, entry))
     else:
@@ -152,7 +153,8 @@ def normalize_field(raw, catalog, ask_jev, dictionary=None, noun="기술",
     def loop_into_output(text, path):
         loop_result = run_loop(text, catalog, ask_jev, noun, threshold, maximum_rounds)
         output["calls"] += len(loop_result["rounds"])
-        output["confirmed"] += [item for item in loop_result["picked"] if item["prob"] >= threshold]
+        output["confirmed"] += [item for item, probability in zip(loop_result["picked"], loop_result["picked_probability"])
+                                if probability >= threshold]
         output["issues"] += loop_result["issues"]
         output["steps"].append({"path": path, "text": text, "status": loop_result["status"],
                                 "rounds": loop_result["rounds"]})
