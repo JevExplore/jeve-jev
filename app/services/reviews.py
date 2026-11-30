@@ -77,7 +77,8 @@ def open_review(db, row_id, source_revision, branch):
             raise ReviewConflict("해당 갈래의 정규화가 완료된 뒤 검토할 수 있습니다.")
 
         connection.execute(
-            """INSERT INTO review_tasks (row_id, revision, branch, status) VALUES (?, ?, ?, 'open')
+            """INSERT INTO review_tasks (row_id, revision, branch, status, created_at)
+               VALUES (?, ?, ?, 'open', CURRENT_TIMESTAMP)
                ON CONFLICT (row_id, revision, branch) DO NOTHING""",
             (row_id, source_revision, branch),
         )
@@ -242,3 +243,4 @@ def decide(db, task_id, decision, get_resources):
             rebuild_participations(connection, record["person_id"])
         updated = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = ?", (task_id,)).fetchone()
     return review_response(updated)
+
