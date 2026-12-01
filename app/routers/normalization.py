@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 
 from jev_loop.participation import is_approved
 
-from app.db import decode
+from app.db import LATEST_RULES_SQL, decode
 from app.schemas import IngestResult, JobStatus, ProfileSnapshot
 from app.services.normalization import ProfileRevisionConflict, SourceConflict, ingest_profile
 from app.services.publication import get_evidence, list_batches, list_events, list_participations
@@ -45,7 +45,7 @@ def submit_profile(person_id: str, snapshot: ProfileSnapshot, request: Request,
 def get_job(job_id: int, request: Request):
     with request.app.state.db.transaction(write=False) as connection:
         job = connection.execute(
-            f"SELECT {JOB_COLUMNS} FROM row_jobs WHERE job_id = ?", (job_id,)
+            f"SELECT {JOB_COLUMNS} FROM jev_api.row_jobs WHERE job_id = %s", (job_id,)
         ).fetchone()
         if job is None:
             raise HTTPException(404, "정규화 작업을 찾을 수 없습니다.")
@@ -56,13 +56,17 @@ def get_job(job_id: int, request: Request):
 def retry_job(job_id: int, request: Request):
     with request.app.state.db.transaction() as connection:
         updated = connection.execute(
-            """UPDATE row_jobs SET status = 'queued', error = NULL
-               WHERE job_id = ? AND status = 'failed'
-                 AND EXISTS (SELECT 1 FROM source_rows
-                             WHERE row_id = row_jobs.row_id AND revision = row_jobs.revision AND active = 1)""",
+            """UPDATE jev_api.row_jobs SET status = 'queued', error = NULL
+               WHERE job_id = %s AND status = 'failed'
+                 AND EXISTS (SELECT 1 FROM jev_api.source_rows
+                             WHERE row_id = jev_api.row_jobs.row_id
+                               AND revision = jev_api.row_jobs.revision
+                               AND active = TRUE)""",
             (job_id,),
         )
-        job = connection.execute(f"SELECT {JOB_COLUMNS} FROM row_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        job = connection.execute(
+            f"SELECT {JOB_COLUMNS} FROM jev_api.row_jobs WHERE job_id = %s", (job_id,)
+        ).fetchone()
         if job is None:
             raise HTTPException(404, "정규화 작업을 찾을 수 없습니다.")
         if updated.rowcount != 1:
@@ -75,13 +79,13 @@ def get_row(row_id: str, request: Request):
     with request.app.state.db.transaction(write=False) as connection:
         row = connection.execute(
             """SELECT row.row_id, row.revision, job.job_id, job.status, result.result,
-                      EXISTS(SELECT 1 FROM review_tasks AS review
+                      EXISTS(SELECT 1 FROM jev_api.review_tasks AS review
                              WHERE review.row_id = row.row_id AND review.revision = row.revision
                                AND review.status = 'changes_requested') AS changes_requested
-               FROM source_rows AS row
-               JOIN row_jobs AS job USING (row_id, revision)
-               LEFT JOIN row_results AS result USING (row_id, revision)
-               WHERE row.row_id = ? AND row.active = 1""",
+               FROM jev_api.source_rows AS row
+               JOIN jev_api.row_jobs AS job USING (row_id, revision)
+               LEFT JOIN jev_api.row_results AS result USING (row_id, revision)
+               WHERE row.row_id = %s AND row.active = TRUE""",
             (row_id,),
         ).fetchone()
         if row is None:
@@ -125,24 +129,35 @@ def get_outbox_batches(request: Request, after: int = Query(0, ge=0), limit: int
 @router.get("/dictionary")
 def list_dictionary_rules(request: Request, kind: str | None = None, status: str | None = None,
                           include_base: bool = False):
-    """운영 중 사전에 더하거나 막은 표기 (시작 사전 n_data/dictionary 0.4.0 위에 얹힌 것).
-
-    include_base=true면 시작 사전 0.4.0의 확정 표기도 origin 'baseline'으로 같이 준다 (#38).
-    """
-    base = []
-    if include_base:
-        resources = request.app.state.get_resources()
-        for name, branch in (("client", "client_project"), ("tech", "tech"), ("role", "role")):
-            if kind in (None, name) and status in (None, "active"):
-                base += [{"rule_id": None, "kind": name, "alias_key": key, "item_id": item_id, "origin": "baseline",
-                          "status": "active", "row_id": None, "task_id": None, "actor": None, "reason": None,
-                          "created_at": None}
-                         for key, item_id in sorted((resources[branch]["dictionary"] or {}).items())]
+    """RDS dictionary.rule_version의 최신 별칭 규칙. include_base=true면 baseline도 함께 반환한다."""
     with request.app.state.db.transaction(write=False) as connection:
-        rules = connection.execute(
-            """SELECT rule_id, kind, alias_key, item_id, origin, status, row_id, task_id, actor, reason, created_at
-               FROM dictionary_rules WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR status = ?)
-               ORDER BY rule_id""",
-            (kind, kind, status, status),
-        ).fetchall()
-    return {"rules": base + [dict(rule) for rule in rules]}
+        sql = LATEST_RULES_SQL
+        params = []
+        if not include_base:
+            sql += " AND v.origin <> 'baseline'"
+        if kind is not None:
+            sql += " AND v.entity_type = %s"
+            params.append(kind)
+        if status is not None:
+            sql += " AND v.status = %s"
+            params.append(status)
+        sql += " ORDER BY v.created_at, v.alias_key"
+        rows = connection.execute(sql, params).fetchall()
+    result = []
+    for row in rows:
+        meta = row["conditions"] if isinstance(row["conditions"], dict) else {}
+        result.append({
+            "rule_id": str(row["rule_id"]),
+            "kind": row["kind"],
+            "alias_key": row["alias_key"],
+            "alias_text": row["alias_text"],
+            "item_id": row["item_id"],
+            "origin": row["origin"],
+            "status": row["status"],
+            "row_id": meta.get("row_id"),
+            "task_id": meta.get("task_id"),
+            "actor": meta.get("actor"),
+            "reason": row["block_reason"],
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        })
+    return {"rules": result}

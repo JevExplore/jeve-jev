@@ -5,7 +5,6 @@ import logging
 import os
 import time
 from contextlib import closing
-from pathlib import Path
 from uuid import uuid4
 
 from jev_loop import prompts
@@ -13,14 +12,15 @@ from jev_loop.data import load_env
 from jev_loop.growth import jev_entries
 from jev_loop.jev_client import jev_client_from_env
 from jev_loop.participation import is_approved
-from jev_loop.project_row import as_of_date, load_resources, normalize_project_row
+from jev_loop.project_row import as_of_date, normalize_project_row
 from jev_loop.run import quiet_dry_run
 
-from app.db import Database, decode, encode, register_alias, with_rules
+from app.db import Database, decode, dsn_from_env, encode, register_alias, with_rules
+from app.rds_resources import load_resources_from_rds
 from app.services.publication import rebuild_participations
+from app.services.rds_sync import sync_work_career
 
 LOGGER = logging.getLogger(__name__)
-OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
 
 
 def api_mode(*, dry_run=False):
@@ -30,13 +30,9 @@ def api_mode(*, dry_run=False):
     return "demo" if dry_run else mode
 
 
-def database_from_env(mode=None):
-    mode = mode or api_mode()
-    live_path = Path(os.getenv("JEVE_API_DB") or OUTPUT_DIR / "fastapi.sqlite3").expanduser()
-    demo_path = Path(os.getenv("JEVE_API_DEMO_DB") or OUTPUT_DIR / "fastapi-demo.sqlite3").expanduser()
-    if live_path.resolve() == demo_path.resolve():
-        raise ValueError("JEVE_API_DB와 JEVE_API_DEMO_DB에는 서로 다른 파일을 지정하세요.")
-    return Database(demo_path if mode == "demo" else live_path)
+def database_from_env(mode=None, *, max_size=4):
+    api_mode() if mode is None else mode
+    return Database(dsn_from_env(), min_size=1, max_size=max_size)
 
 
 def claim_job(db, lease_seconds=1800):
@@ -44,50 +40,65 @@ def claim_job(db, lease_seconds=1800):
     with db.transaction() as connection:
         job = connection.execute(
             """SELECT job.job_id, job.row_id, job.revision, source.person_id, source.raw, source.context
-               FROM row_jobs AS job
-               JOIN source_rows AS source ON source.row_id = job.row_id AND source.revision = job.revision
-               WHERE source.active = 1 AND
-                   (job.status = 'queued' OR (job.status = 'running' AND job.lease_until <= ?))
+               FROM jev_api.row_jobs AS job
+               JOIN jev_api.source_rows AS source ON source.row_id = job.row_id AND source.revision = job.revision
+               WHERE source.active = TRUE AND
+                   (job.status = 'queued' OR (job.status = 'running' AND job.lease_until <= %s))
                  AND NOT EXISTS (
-                     SELECT 1 FROM row_jobs AS peer
-                     JOIN source_rows AS current ON current.row_id = peer.row_id AND current.revision = peer.revision
-                     WHERE current.person_id = source.person_id AND current.active = 1
-                       AND peer.status = 'running' AND peer.lease_until > ?
+                     SELECT 1 FROM jev_api.row_jobs AS peer
+                     JOIN jev_api.source_rows AS current ON current.row_id = peer.row_id AND current.revision = peer.revision
+                     WHERE current.person_id = source.person_id AND current.active = TRUE
+                       AND peer.status = 'running' AND peer.lease_until > %s
                  )
-               ORDER BY job.job_id LIMIT 1""",
+               ORDER BY job.job_id
+               FOR UPDATE OF job SKIP LOCKED
+               LIMIT 1""",
             (now, now),
         ).fetchone()
         if job is None:
             return None
         connection.execute(
-            """UPDATE row_jobs SET status = 'running', lease_token = ?, lease_until = ?
-               WHERE job_id = ?""",
+            """UPDATE jev_api.row_jobs SET status = 'running', lease_token = %s, lease_until = %s
+               WHERE job_id = %s""",
             (token, now + lease_seconds, job["job_id"]),
         )
         return dict(job, lease_token=token)
 
 
 def finish_job(db, job, *, result=None, error=None, resources=None):
-    """결과 저장, 검토 카드, 참여 재계산. resources가 있으면 Jev 0.95 이상 표기를 사전에 등록한다."""
+    """결과 저장, 검토 카드, 참여 재계산. resources가 있으면 Jev 0.95 이상 표기를 RDS 사전에 등록한다."""
     with db.transaction() as connection:
         update = connection.execute(
-            """UPDATE row_jobs SET status = ?, error = ?, lease_token = NULL, lease_until = NULL
-               WHERE job_id = ? AND status = 'running' AND lease_token = ?
-                 AND EXISTS (SELECT 1 FROM source_rows
-                             WHERE row_id = row_jobs.row_id AND revision = row_jobs.revision AND active = 1)""",
+            """UPDATE jev_api.row_jobs SET status = %s, error = %s, lease_token = NULL, lease_until = NULL
+               WHERE job_id = %s AND status = 'running' AND lease_token = %s
+                 AND EXISTS (SELECT 1 FROM jev_api.source_rows
+                             WHERE row_id = jev_api.row_jobs.row_id
+                               AND revision = jev_api.row_jobs.revision
+                               AND active = TRUE)""",
             ("failed" if error else "completed", error, job["job_id"], job["lease_token"]),
         )
         if update.rowcount != 1 or error:
             return
         connection.execute(
-            "INSERT INTO row_results (row_id, revision, person_id, result, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            """INSERT INTO jev_api.row_results (row_id, revision, person_id, result, created_at)
+               VALUES (%s, %s, %s, %s, now())""",
             (job["row_id"], job["revision"], job["person_id"], encode(result)),
         )
-        connection.executemany(
-            """INSERT INTO review_tasks (row_id, revision, branch, status, created_at)
-               VALUES (?, ?, ?, 'open', CURRENT_TIMESTAMP)""",
-            ((job["row_id"], job["revision"], branch) for branch, value in result["branches"].items()
-             if value["issues"]),
+        has_issues = False
+        for branch, value in result["branches"].items():
+            if value["issues"]:
+                has_issues = True
+                connection.execute(
+                    """INSERT INTO jev_api.review_tasks (row_id, revision, branch, status, created_at)
+                       VALUES (%s, %s, %s, 'open', now())""",
+                    (job["row_id"], job["revision"], branch),
+                )
+        sync_work_career(
+            connection,
+            row_id=job["row_id"],
+            revision=job["revision"],
+            result=result,
+            review_status="pending" if has_issues else "auto",
         )
         if resources is not None:
             for kind, text, item_id in jev_entries(result):
@@ -97,11 +108,7 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
 
 
 def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
-    """작업 하나. 사전은 시작 사전(resources) 위에 운영 중 등록을 얹어 쓴다 (채택 파이프라인).
-
-    strict_period=True면 참여 기간을 품는 계약이 없을 때 그 고객사 전체로 넓히지 않는다 (PROJECT_PERIOD_CONFLICT).
-    채택 파이프라인 결과(README)는 넓히는 쪽(False)으로 냈다.
-    """
+    """작업 하나. 사전은 RDS dictionary.rule_version 최신 상태를 반영해 쓴다."""
     job = claim_job(db)
     if job is None:
         return False
@@ -122,7 +129,7 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
 
 def run_normalizer(db, *, dry_run, once, strict_period=False):
     as_of = as_of_date()
-    resources = load_resources()
+    resources = load_resources_from_rds(db)
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
     while True:
         if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
@@ -163,17 +170,20 @@ def main():
         mode = api_mode(dry_run=args.dry_run)
         if args.sqs and mode == "demo":
             raise ValueError("실제 SQS 원천 워커는 JEVE_API_MODE=live에서 실행하세요.")
-        db = database_from_env(mode)
+        db = database_from_env(mode, max_size=2)
     except ValueError as error:
         parser.error(str(error))
     db.initialize()
-    LOGGER.info("모드 %s, DB %s", mode, db.path)
-    if args.sqs:
-        run_sqs(db, once=args.once)
-    else:
-        prompts.set_language(args.lang)
-        LOGGER.info("Jev 프롬프트 %s / %s", prompts.field_version(), prompts.client_project_version())
-        run_normalizer(db, dry_run=mode == "demo", once=args.once, strict_period=args.strict_period)
+    LOGGER.info("모드 %s, RDS %s", mode, db.path)
+    try:
+        if args.sqs:
+            run_sqs(db, once=args.once)
+        else:
+            prompts.set_language(args.lang)
+            LOGGER.info("Jev 프롬프트 %s / %s", prompts.field_version(), prompts.client_project_version())
+            run_normalizer(db, dry_run=mode == "demo", once=args.once, strict_period=args.strict_period)
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

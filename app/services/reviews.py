@@ -1,7 +1,9 @@
 """Apply User2 decisions to the current source revision and keep an audit record."""
+import datetime
 
-from app.db import AliasConflict, decode, encode, register_alias
+from app.db import AliasConflict, LATEST_RULES_SQL, decode, encode, register_alias
 from app.services.publication import rebuild_participations
+from app.services.rds_sync import sync_work_career
 from jev_loop.client_project import project_covers_period
 
 
@@ -21,13 +23,19 @@ REVIEW_QUERY = """
 SELECT tasks.task_id, tasks.row_id, tasks.revision, tasks.branch, tasks.status,
        tasks.decision_revision, source.person_id, source.active, results.result,
        log.action AS last_action, log.actor AS last_actor, log.detail AS last_detail
-FROM review_tasks AS tasks
-JOIN source_rows AS source USING (row_id, revision)
-JOIN row_results AS results USING (row_id, revision)
-LEFT JOIN decision_log AS log ON log.decision_id = (
-    SELECT MAX(entry.decision_id) FROM decision_log AS entry WHERE entry.task_id = tasks.task_id
+FROM jev_api.review_tasks AS tasks
+JOIN jev_api.source_rows AS source USING (row_id, revision)
+JOIN jev_api.row_results AS results USING (row_id, revision)
+LEFT JOIN jev_api.decision_log AS log ON log.decision_id = (
+    SELECT MAX(entry.decision_id) FROM jev_api.decision_log AS entry WHERE entry.task_id = tasks.task_id
 )
 """
+
+
+def _iso(value):
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
 def review_response(record):
@@ -64,32 +72,29 @@ def parse_cursor(cursor):
 
 
 def list_reviews(db, person_id, status, limit, offset, cursor=None):
-    """카드 목록과 다음 커서. 커서를 쓰면 task_id 순으로 이어 읽는다 (#37).
-
-    첫 요청(offset 0, cursor 없음) 때의 최대 task_id를 스냅샷으로 커서에 넣는다. 그 뒤 페이지는 스냅샷 안에서
-    앞 페이지 마지막 task_id 다음부터 읽어서, 페이지 사이에 카드가 처리되거나 새로 생겨도 빠지거나 겹치지 않는다.
-    offset을 주면 예전처럼 offset으로 읽고 커서는 주지 않는다.
-    """
+    """카드 목록과 다음 커서. 커서를 쓰면 task_id 순으로 이어 읽는다 (#37)."""
     with db.transaction(write=False) as connection:
         if offset:
             records = connection.execute(
                 REVIEW_QUERY + """
-                WHERE tasks.status = ? AND (? IS NULL OR source.person_id = ?)
-                ORDER BY tasks.task_id LIMIT ? OFFSET ?
+                WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)
+                ORDER BY tasks.task_id LIMIT %s OFFSET %s
                 """,
                 (status, person_id, person_id, limit, offset),
             ).fetchall()
             return [review_response(record) for record in records], None
         if cursor is None:
-            snapshot = connection.execute("SELECT COALESCE(MAX(task_id), 0) FROM review_tasks").fetchone()[0]
+            snapshot = connection.execute(
+                "SELECT COALESCE(MAX(task_id), 0) AS max_id FROM jev_api.review_tasks"
+            ).fetchone()["max_id"]
             after = 0
         else:
             snapshot, after = parse_cursor(cursor)
         records = connection.execute(
             REVIEW_QUERY + """
-            WHERE tasks.status = ? AND (? IS NULL OR source.person_id = ?)
-              AND tasks.task_id > ? AND tasks.task_id <= ?
-            ORDER BY tasks.task_id LIMIT ?
+            WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)
+              AND tasks.task_id > %s AND tasks.task_id <= %s
+            ORDER BY tasks.task_id LIMIT %s
             """,
             (status, person_id, person_id, after, snapshot, limit + 1),
         ).fetchall()
@@ -102,26 +107,28 @@ def open_review(db, row_id, source_revision, branch):
     """Open a card for an existing result without changing its published values."""
     with db.transaction() as connection:
         source = connection.execute(
-            "SELECT revision, active FROM source_rows WHERE row_id = ? ORDER BY revision DESC LIMIT 1", (row_id,)
+            "SELECT revision, active FROM jev_api.source_rows WHERE row_id = %s ORDER BY revision DESC LIMIT 1",
+            (row_id,),
         ).fetchone()
         if source is None:
             raise ReviewNotFound("원천 이력을 찾을 수 없습니다.")
         if not source["active"] or source["revision"] != source_revision:
             raise ReviewConflict("원천 이력이 수정됐습니다. 최신 버전을 열어주세요.")
         result = connection.execute(
-            "SELECT result FROM row_results WHERE row_id = ? AND revision = ?", (row_id, source_revision)
+            "SELECT result FROM jev_api.row_results WHERE row_id = %s AND revision = %s",
+            (row_id, source_revision),
         ).fetchone()
         if result is None or branch not in decode(result["result"])["branches"]:
             raise ReviewConflict("해당 갈래의 정규화가 완료된 뒤 검토할 수 있습니다.")
 
         connection.execute(
-            """INSERT INTO review_tasks (row_id, revision, branch, status, created_at)
-               VALUES (?, ?, ?, 'open', CURRENT_TIMESTAMP)
+            """INSERT INTO jev_api.review_tasks (row_id, revision, branch, status, created_at)
+               VALUES (%s, %s, %s, 'open', now())
                ON CONFLICT (row_id, revision, branch) DO NOTHING""",
             (row_id, source_revision, branch),
         )
         record = connection.execute(
-            REVIEW_QUERY + "WHERE tasks.row_id = ? AND tasks.revision = ? AND tasks.branch = ?",
+            REVIEW_QUERY + "WHERE tasks.row_id = %s AND tasks.revision = %s AND tasks.branch = %s",
             (row_id, source_revision, branch),
         ).fetchone()
     return review_response(record)
@@ -215,7 +222,7 @@ def alias_pairs(branch, previous_card, card, decision):
 
 def decide(db, task_id, decision, get_resources):
     with db.transaction() as connection:
-        record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = ?", (task_id,)).fetchone()
+        record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
         if record is None:
             raise ReviewNotFound("검토 카드를 찾을 수 없습니다.")
         if not record["active"] or record["status"] == "superseded":
@@ -239,7 +246,7 @@ def decide(db, task_id, decision, get_resources):
             new_status = "changes_requested"
         else:
             correction_pending = connection.execute(
-                """SELECT 1 FROM review_tasks WHERE row_id = ? AND revision = ?
+                """SELECT 1 FROM jev_api.review_tasks WHERE row_id = %s AND revision = %s
                    AND status = 'changes_requested' LIMIT 1""",
                 (record["row_id"], record["revision"]),
             ).fetchone()
@@ -263,29 +270,37 @@ def decide(db, task_id, decision, get_resources):
             decision = dict(decision, registered=registered)
             result["branches"][branch] = card
             connection.execute(
-                "UPDATE row_results SET result = ? WHERE row_id = ? AND revision = ?",
+                "UPDATE jev_api.row_results SET result = %s WHERE row_id = %s AND revision = %s",
                 (encode(result), record["row_id"], record["revision"]),
             )
             new_status = "resolved"
 
         connection.execute(
-            "UPDATE review_tasks SET status = ?, decision_revision = decision_revision + 1 WHERE task_id = ?",
+            "UPDATE jev_api.review_tasks SET status = %s, decision_revision = decision_revision + 1 WHERE task_id = %s",
             (new_status, task_id),
         )
         detail = {**decision, "source_revision": record["revision"], "previous_card": previous_card}
         connection.execute(
-            "INSERT INTO decision_log (task_id, action, actor, detail) VALUES (?, ?, ?, ?)",
+            "INSERT INTO jev_api.decision_log (task_id, action, actor, detail) VALUES (%s, %s, %s, %s)",
             (task_id, action, decision["actor"], encode(detail)),
         )
-        if new_status == "resolved":
+        if new_status == "changes_requested":
+            sync_work_career(
+                connection, row_id=record["row_id"], revision=record["revision"],
+                result=result, review_status="held",
+            )
+        else:
+            still_pending = any(value.get("issues") for value in result["branches"].values())
+            sync_work_career(
+                connection, row_id=record["row_id"], revision=record["revision"],
+                result=result, review_status="pending" if still_pending else "approved",
+            )
             rebuild_participations(connection, record["person_id"])
-        updated = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = ?", (task_id,)).fetchone()
+        updated = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
     return review_response(updated)
 
 
 # ---------------------------------------------------------------- 관리자 홈 요약, 처리 내역 (#38)
-# 날짜는 한국 시간(KST, UTC+9) 기준. DB 시각은 SQLite CURRENT_TIMESTAMP(UTC)
-KST_OFFSET = "+9 hours"
 BRANCHES = ("client_project", "tech", "role")
 
 
@@ -298,28 +313,32 @@ def confidence_band(card):
 def dashboard_summary(db, top=10):
     with db.transaction(write=False) as connection:
         latest = connection.execute(
-            """SELECT source.row_id, source.revision, results.result IS NOT NULL AS judged
-               FROM source_rows AS source
-               LEFT JOIN row_results AS results USING (row_id, revision)
-               WHERE source.active = 1"""
+            """SELECT source.row_id, source.revision, (results.result IS NOT NULL) AS judged
+               FROM jev_api.source_rows AS source
+               LEFT JOIN jev_api.row_results AS results USING (row_id, revision)
+               WHERE source.active = TRUE"""
         ).fetchall()
         tasks = connection.execute(
             """SELECT tasks.row_id, tasks.revision, tasks.branch, tasks.status, tasks.created_at, results.result
-               FROM review_tasks AS tasks
-               JOIN source_rows AS source USING (row_id, revision)
-               JOIN row_results AS results USING (row_id, revision)
-               WHERE source.active = 1"""
+               FROM jev_api.review_tasks AS tasks
+               JOIN jev_api.source_rows AS source USING (row_id, revision)
+               JOIN jev_api.row_results AS results USING (row_id, revision)
+               WHERE source.active = TRUE"""
         ).fetchall()
-        oldest = connection.execute(
-            f"""SELECT CAST(julianday(datetime('now', '{KST_OFFSET}')) - julianday(datetime(MIN(tasks.created_at), '{KST_OFFSET}'))
-                       AS INTEGER) AS days
-                FROM review_tasks AS tasks JOIN source_rows AS source USING (row_id, revision)
-                WHERE source.active = 1 AND tasks.status IN ('open', 'changes_requested')"""
-        ).fetchone()["days"]
+        oldest_row = connection.execute(
+            """SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MIN(tasks.created_at))) / 86400)::integer AS days
+               FROM jev_api.review_tasks AS tasks
+               JOIN jev_api.source_rows AS source USING (row_id, revision)
+               WHERE source.active = TRUE AND tasks.status IN ('open', 'changes_requested')"""
+        ).fetchone()
+        oldest = oldest_row["days"] if oldest_row else None
         daily = connection.execute(
-            f"""SELECT date(created_at, '{KST_OFFSET}') AS day, COUNT(*) AS approved FROM decision_log
-                WHERE action = 'approve' AND date(created_at, '{KST_OFFSET}') >= date('now', '{KST_OFFSET}', '-6 days')
-                GROUP BY day"""
+            """SELECT to_char(created_at AT TIME ZONE 'Asia/Seoul', 'YYYY-MM-DD') AS day,
+                      COUNT(*)::integer AS approved
+               FROM jev_api.decision_log
+               WHERE action = 'approve'
+                 AND (created_at AT TIME ZONE 'Asia/Seoul')::date >= ((now() AT TIME ZONE 'Asia/Seoul')::date - 6)
+               GROUP BY day"""
         ).fetchall()
     by_row = {}
     for task in tasks:
@@ -348,7 +367,6 @@ def dashboard_summary(db, top=10):
                 key = (task["branch"], target)
                 notations[key] = notations.get(key, 0) + 1
     days = {row["day"]: row["approved"] for row in daily}
-    import datetime
     today = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)).date()
     recent = [{"date": (today - datetime.timedelta(days=offset)).isoformat(),
                "approved": days.get((today - datetime.timedelta(days=offset)).isoformat(), 0)} for offset in range(6, -1, -1)]
@@ -368,29 +386,31 @@ def _names(resources, branch, codes):
 
 
 def list_changes(db, get_resources, limit=50, before=None):
-    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록과 막음(dictionary). 최신 순, before 커서로 이어 읽음.
-
-    커서는 앞 페이지 마지막 항목의 cursor 값('<시각>|<id>'). 시각이 같으면 id 순.
-    """
+    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록과 막음(dictionary). 최신 순, before 커서로 이어 읽음."""
     resources = get_resources()
     events = []
     with db.transaction(write=False) as connection:
         for log in connection.execute(
             """SELECT log.decision_id, log.action, log.actor, log.detail, log.created_at, tasks.branch, tasks.row_id,
                       source.person_id
-               FROM decision_log AS log JOIN review_tasks AS tasks USING (task_id)
-               JOIN source_rows AS source ON source.row_id = tasks.row_id AND source.revision = tasks.revision"""):
+               FROM jev_api.decision_log AS log
+               JOIN jev_api.review_tasks AS tasks USING (task_id)
+               JOIN jev_api.source_rows AS source ON source.row_id = tasks.row_id AND source.revision = tasks.revision"""
+        ).fetchall():
             detail = decode(log["detail"])
             codes = detail.get("item_ids") or [code for code in (detail.get("project_id"), detail.get("client_id")) if code]
             previous = detail.get("previous_card") or {}
-            events.append({"id": f"review:{log['decision_id']}", "at": log["created_at"], "branch": log["branch"],
+            events.append({"id": f"review:{log['decision_id']}", "at": _iso(log["created_at"]), "branch": log["branch"],
                            "source": "review", "action": log["action"], "target": previous.get("raw") or ", ".join(
                                issue.get("target") for issue in previous.get("issues", []) if issue.get("target")),
                            "results": _names(resources, log["branch"], codes), "actor": log["actor"],
                            "row_id": log["row_id"], "person_id": log["person_id"], "note": detail.get("note")})
         for row in connection.execute(
-            """SELECT results.row_id, results.person_id, results.result, results.created_at FROM row_results AS results
-               JOIN source_rows AS source USING (row_id, revision) WHERE source.active = 1 AND results.created_at IS NOT NULL"""):
+            """SELECT results.row_id, results.person_id, results.result, results.created_at
+               FROM jev_api.row_results AS results
+               JOIN jev_api.source_rows AS source USING (row_id, revision)
+               WHERE source.active = TRUE AND results.created_at IS NOT NULL"""
+        ).fetchall():
             result = decode(row["result"])
             for branch in BRANCHES:
                 card = result["branches"].get(branch)
@@ -401,18 +421,22 @@ def list_changes(db, get_resources, limit=50, before=None):
                     target = None
                 else:
                     codes, target = [item["id"] for item in card["confirmed"]], card.get("raw")
-                events.append({"id": f"auto:{row['row_id']}:{branch}", "at": row["created_at"], "branch": branch,
+                events.append({"id": f"auto:{row['row_id']}:{branch}", "at": _iso(row["created_at"]), "branch": branch,
                                "source": "auto", "action": "auto_confirm", "target": target,
                                "results": _names(resources, branch, codes), "actor": None,
                                "row_id": row["row_id"], "person_id": row["person_id"], "note": None})
-        for rule in connection.execute("SELECT * FROM dictionary_rules"):
+        for rule in connection.execute(
+            LATEST_RULES_SQL + " AND v.origin <> 'baseline'"
+        ).fetchall():
             branch = {"client": "client_project"}.get(rule["kind"], rule["kind"])
-            events.append({"id": f"dictionary:{rule['rule_id']}", "at": rule["created_at"], "branch": branch,
-                           "source": "dictionary", "action": "alias_add" if rule["status"] == "active" else "alias_block",
-                           "target": rule["alias_key"],
+            meta = rule["conditions"] if isinstance(rule["conditions"], dict) else {}
+            events.append({"id": f"dictionary:{rule['rule_id']}", "at": _iso(rule["created_at"]), "branch": branch,
+                           "source": "dictionary",
+                           "action": "alias_add" if rule["status"] == "active" else "alias_block",
+                           "target": rule["alias_text"] or rule["alias_key"],
                            "results": _names(resources, branch, [rule["item_id"]] if rule["item_id"] else []),
-                           "actor": rule["actor"] or rule["origin"], "row_id": rule["row_id"], "person_id": None,
-                           "note": rule["reason"]})
+                           "actor": meta.get("actor") or rule["origin"], "row_id": meta.get("row_id"),
+                           "person_id": None, "note": rule["block_reason"]})
     for event in events:
         event["cursor"] = f"{event['at']}|{event['id']}"
     events.sort(key=lambda event: (event["at"] or "", event["id"]), reverse=True)

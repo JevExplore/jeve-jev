@@ -3,6 +3,7 @@ import re
 
 from app.db import encode
 from app.services.publication import rebuild_participations
+from app.services.rds_sync import sync_person_and_document, sync_source_row
 from jev_loop.data import to_date
 from jev_loop.project_row import CONTEXT_KEYS
 
@@ -76,7 +77,7 @@ def _summary(person_id, *, ignored_stale=False):
 
 def _find_source(conn, source_key):
     return conn.execute(
-        "SELECT person_id, source_version, source_sequencer FROM profiles WHERE source_key = ?",
+        "SELECT person_id, source_version, source_sequencer FROM jev_api.profiles WHERE source_key = %s",
         (source_key,),
     ).fetchone()
 
@@ -91,28 +92,33 @@ def stale_source_summary(db, *, source_key, source_version, source_sequencer):
     return None
 
 
-def _replace_row(conn, person_id, row_id, previous, raw, context, source_key, source_version):
+def _replace_row(conn, person_id, row_id, previous, raw, context, source_key, source_version, source_id):
     """Keep prior revisions for audit and deactivate their in-flight jobs and cards."""
     removed = raw is None
     revision = 1 if previous is None else previous["revision"] + 1
     if previous is not None and previous["active"]:
         old_key = (row_id, previous["revision"])
-        conn.execute("UPDATE source_rows SET active = 0 WHERE row_id = ? AND revision = ?", old_key)
-        conn.execute("""UPDATE row_jobs SET status = 'superseded', lease_token = NULL, lease_until = NULL
-                        WHERE row_id = ? AND revision = ? AND status IN ('queued', 'running', 'failed')""",
+        conn.execute("UPDATE jev_api.source_rows SET active = FALSE WHERE row_id = %s AND revision = %s", old_key)
+        conn.execute("""UPDATE jev_api.row_jobs SET status = 'superseded', lease_token = NULL, lease_until = NULL
+                        WHERE row_id = %s AND revision = %s AND status IN ('queued', 'running', 'failed')""",
                      old_key)
-        conn.execute("""UPDATE review_tasks SET status = 'superseded', decision_revision = decision_revision + 1
-                        WHERE row_id = ? AND revision = ? AND status IN ('open', 'changes_requested')""", old_key)
-    conn.execute("""INSERT INTO source_rows
+        conn.execute("""UPDATE jev_api.review_tasks SET status = 'superseded', decision_revision = decision_revision + 1
+                        WHERE row_id = %s AND revision = %s AND status IN ('open', 'changes_requested')""", old_key)
+    stored_raw = previous["raw"] if removed else raw
+    conn.execute("""INSERT INTO jev_api.source_rows
                       (row_id, revision, person_id, raw, context, active, removed, source_key, source_version)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                 (row_id, revision, person_id, previous["raw"] if removed else raw, context,
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                 (row_id, revision, person_id, stored_raw, context,
                   not removed, removed, source_key, source_version))
+    sync_source_row(conn, row_id=row_id, revision=revision, source_id=source_id,
+                    person_id=person_id, raw_json=stored_raw)
     if removed:
         return None
-    job = conn.execute("INSERT INTO row_jobs (row_id, revision, status) VALUES (?, ?, 'queued')",
-                       (row_id, revision))
-    return job.lastrowid
+    job = conn.execute(
+        "INSERT INTO jev_api.row_jobs (row_id, revision, status) VALUES (%s, %s, 'queued') RETURNING job_id",
+        (row_id, revision),
+    ).fetchone()
+    return job["job_id"]
 
 
 class ProfileRevisionConflict(ValueError):
@@ -121,11 +127,7 @@ class ProfileRevisionConflict(ValueError):
 
 def ingest_profile(db, profile, *, source_key=None, source_version=None, source_sequencer=None,
                    expected_revision=None):
-    """Persist a full profile snapshot, including deletions, in one transaction.
-
-    expected_revision(If-Match)을 주면 지금 프로필 버전과 같을 때만 반영한다. 001 → 001,002 저장 뒤
-    첫 요청이 늦게 다시 와도 002를 지우지 않게 하려는 것. 처음 접수하는 사람은 0이다.
-    """
+    """Persist a full profile snapshot, including deletions, in one PostgreSQL transaction."""
     _validate_source_revision(source_key, source_version, source_sequencer)
 
     with db.transaction() as conn:
@@ -134,7 +136,10 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
             return _summary(owner["person_id"], ignored_stale=True)
 
         person_id, rows = _profile_rows(profile)
-        current = conn.execute("SELECT profile_revision FROM profiles WHERE person_id = ?", (person_id,)).fetchone()
+        current = conn.execute(
+            "SELECT profile_revision, source_key FROM jev_api.profiles WHERE person_id = %s FOR UPDATE",
+            (person_id,),
+        ).fetchone()
         current_revision = current["profile_revision"] if current is not None else 0
         if expected_revision is not None and expected_revision != current_revision:
             raise ProfileRevisionConflict(
@@ -142,24 +147,26 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
         context = _row_context(profile)
         profile_context = encode({key: value for key, value in profile.items() if key != "project"})
         summary = _summary(person_id)
-        previous_profile = conn.execute(
-            "SELECT source_key FROM profiles WHERE person_id = ?", (person_id,)
-        ).fetchone()
-        current_source = previous_profile["source_key"] if previous_profile is not None else None
+        current_source = current["source_key"] if current is not None else None
         if current_source is not None and current_source != source_key:
             raise SourceConflict("등록된 S3 원천 객체에서만 이 프로필을 갱신할 수 있습니다.")
         if owner is not None and owner["person_id"] != person_id:
             raise SourceConflict("같은 S3 객체에서 person_id를 변경할 수 없습니다.")
-        conn.execute("""INSERT INTO profiles (person_id, context, source_key, source_version, source_sequencer)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(person_id) DO UPDATE SET context = excluded.context,
-                          source_key = excluded.source_key, source_version = excluded.source_version,
-                          source_sequencer = excluded.source_sequencer""",
+
+        source_id = sync_person_and_document(
+            conn, profile, source_key=source_key, source_version=source_version,
+        )
+
+        conn.execute("""INSERT INTO jev_api.profiles (person_id, context, source_key, source_version, source_sequencer)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (person_id) DO UPDATE SET context = EXCLUDED.context,
+                          source_key = EXCLUDED.source_key, source_version = EXCLUDED.source_version,
+                          source_sequencer = EXCLUDED.source_sequencer""",
                      (person_id, profile_context, source_key, source_version, source_sequencer))
-        prior_rows = conn.execute("""SELECT source_rows.* FROM source_rows
+        prior_rows = conn.execute("""SELECT sr.* FROM jev_api.source_rows sr
                                      JOIN (SELECT row_id, MAX(revision) AS revision
-                                           FROM source_rows WHERE person_id = ? GROUP BY row_id) AS latest
-                                       USING (row_id, revision)""", (person_id,))
+                                           FROM jev_api.source_rows WHERE person_id = %s GROUP BY row_id) AS latest
+                                       USING (row_id, revision)""", (person_id,)).fetchall()
         previous_by_id = {item["row_id"]: item for item in prior_rows}
         for row_id in sorted(rows, key=lambda key: int(key.rsplit("-", 1)[1])):
             previous = previous_by_id.get(row_id)
@@ -167,18 +174,21 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
             if previous and previous["active"] and previous["raw"] == raw and previous["context"] == context:
                 summary["unchanged_count"] += 1
                 continue
-            job_id = _replace_row(conn, person_id, row_id, previous, raw, context, source_key, source_version)
+            job_id = _replace_row(conn, person_id, row_id, previous, raw, context,
+                                  source_key, source_version, source_id)
             summary["job_ids"].append(job_id)
             summary["changed_row_ids"].append(row_id)
 
         for row_id in sorted(previous_by_id.keys() - rows.keys()):
             previous = previous_by_id[row_id]
             if previous["active"]:
-                _replace_row(conn, person_id, row_id, previous, None, context, source_key, source_version)
+                _replace_row(conn, person_id, row_id, previous, None, context,
+                             source_key, source_version, source_id)
                 summary["removed_row_ids"].append(row_id)
         if summary["removed_row_ids"]:
             rebuild_participations(conn, person_id)
         revision = current_revision + (1 if summary["changed_row_ids"] or summary["removed_row_ids"] else 0)
-        conn.execute("UPDATE profiles SET profile_revision = ? WHERE person_id = ?", (revision, person_id))
+        conn.execute("UPDATE jev_api.profiles SET profile_revision = %s WHERE person_id = %s",
+                     (revision, person_id))
         summary["profile_revision"] = revision
     return summary

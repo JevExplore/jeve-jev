@@ -1,0 +1,270 @@
+"""정규화 접수·판정·확정 결과를 정식 RDS ERD 테이블(identity, source, work, final, ops)에 동기화한다."""
+import datetime
+import hashlib
+import os
+
+from app.db import encode
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _parse_date(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime.date):
+        return value
+    text = str(value).strip()
+    if len(text) == 8 and text.isdigit():
+        return datetime.date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    try:
+        return datetime.date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def sync_person_and_document(conn, profile, *, source_key=None, source_version=None):
+    """identity.person과 source.document를 upsert하고 source_id를 반환한다."""
+    person_id = profile["person_id"]
+    person_name = (profile.get("person_name") or profile.get("name") or person_id)[:100]
+    default_date = datetime.date(2000, 1, 1)
+    start_year = _parse_date(profile.get("start_year")) or default_date
+    ax_start_year = _parse_date(profile.get("ax_start_year")) or start_year
+
+    conn.execute(
+        """INSERT INTO identity.person (person_id, person_name, start_year, ax_start_year, revision, updated_at)
+           VALUES (%s, %s, %s, %s, 1, now())
+           ON CONFLICT (person_id) DO UPDATE
+           SET person_name = EXCLUDED.person_name,
+               start_year = EXCLUDED.start_year,
+               ax_start_year = EXCLUDED.ax_start_year,
+               revision = identity.person.revision + 1,
+               updated_at = now()""",
+        (person_id, person_name, start_year, ax_start_year),
+    )
+
+    bucket = os.getenv("S3_BUCKET", "local")[:100]
+    object_key = source_key or f"api/{person_id}.json"
+    content_hash = _sha256(encode(profile))
+    row = conn.execute(
+        """INSERT INTO source.document (bucket, object_key, s3_version_id, content_hash)
+           VALUES (%s, %s, %s, %s)
+           ON CONFLICT (bucket, object_key, content_hash) DO UPDATE
+           SET s3_version_id = COALESCE(EXCLUDED.s3_version_id, source.document.s3_version_id)
+           RETURNING source_id""",
+        (bucket, object_key, source_version, content_hash),
+    ).fetchone()
+    return row["source_id"]
+
+
+def sync_source_row(conn, *, row_id, revision, source_id, person_id, raw_json):
+    """source."row"에 원천 이력 한 버전을 기록한다."""
+    conn.execute(
+        """INSERT INTO source."row" (row_id, source_revision, source_id, person_id, raw_json, raw_hash)
+           VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+           ON CONFLICT (row_id, source_revision) DO NOTHING""",
+        (row_id, revision, source_id, person_id, raw_json, _sha256(raw_json)),
+    )
+
+
+def sync_work_career(conn, *, row_id, revision, result, review_status):
+    """work.career를 정규화 결과로 upsert한다 (기간이 유효한 행만 — CHECK 제약 보호)."""
+    common = result.get("common") or {}
+    cp = (result.get("branches") or {}).get("client_project") or {}
+    period_start = _parse_date(cp.get("period_start") or common.get("period_start"))
+    period_end = _parse_date(cp.get("period_end") or common.get("period_end"))
+    duration = cp.get("duration_months") if cp.get("duration_months") is not None else common.get("duration_months")
+    if (period_start is None or period_end is None) and (duration is None or duration <= 0):
+        return
+    period_end_type = cp.get("period_end_type") or common.get("period_end_type") or "recorded"
+    if period_end_type not in ("recorded", "planned"):
+        period_end_type = "recorded"
+    pre_hire = cp.get("pre_hire") if cp.get("pre_hire") is not None else common.get("is_before_joining")
+    pending_branches = [
+        branch for branch, value in (result.get("branches") or {}).items()
+        if value and value.get("issues")
+    ]
+    cat_row = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()
+    catalog_rev = cat_row["revision"] if cat_row else None
+
+    # source."row"가 없는 레거시/단독 테스트 행이면 건너뜀
+    exists = conn.execute(
+        'SELECT 1 FROM source."row" WHERE row_id = %s AND source_revision = %s',
+        (row_id, revision),
+    ).fetchone()
+    if exists is None:
+        return
+
+    conn.execute(
+        """INSERT INTO work.career
+             (row_id, source_revision, pre_hire, period_start, period_end, duration_months,
+              period_end_type, load_phase, review_status, pending_branches,
+              evaluated_catalog_revision, updated_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, 'incremental', %s, %s, %s, now())
+           ON CONFLICT (row_id, source_revision) DO UPDATE
+           SET pre_hire = EXCLUDED.pre_hire,
+               period_start = EXCLUDED.period_start,
+               period_end = EXCLUDED.period_end,
+               duration_months = EXCLUDED.duration_months,
+               period_end_type = EXCLUDED.period_end_type,
+               review_status = EXCLUDED.review_status,
+               pending_branches = EXCLUDED.pending_branches,
+               revision = work.career.revision + 1,
+               evaluated_catalog_revision = EXCLUDED.evaluated_catalog_revision,
+               updated_at = now()""",
+        (row_id, revision, pre_hire, period_start, period_end, duration,
+         period_end_type, review_status, pending_branches, catalog_rev),
+    )
+
+
+def sync_final_participations(conn, person_id, participations, approved_by_row, *, deleted_ids, upserted_payloads):
+    """확정 참여 목록을 final.*(approval, participation, segment, role, tech) 및 ops.outbox에 반영한다."""
+    # 기존 publish_revision 조회 (outbox UNIQUE (aggregate, aggregate_id, publish_revision, event_type) 보호)
+    prev_revs = {
+        row["participation_id"]: row["publish_revision"]
+        for row in conn.execute(
+            "SELECT participation_id, publish_revision FROM final.participation WHERE person_id = %s",
+            (person_id,),
+        ).fetchall()
+    }
+    max_outbox_revs = {
+        row["aggregate_id"]: row["max_rev"]
+        for row in conn.execute(
+            """SELECT aggregate_id, MAX(publish_revision) AS max_rev
+               FROM ops.outbox WHERE aggregate = 'participation' AND person_id = %s
+               GROUP BY aggregate_id""",
+            (person_id,),
+        ).fetchall()
+    }
+
+    def next_rev(pid):
+        return max(prev_revs.get(pid, 0), max_outbox_revs.get(pid, 0)) + 1
+
+    # 기존 final 자식 → 부모 순서로 정리 (이 사람의 participation 전체 재구성)
+    conn.execute(
+        """DELETE FROM final.segment_role
+           WHERE row_id IN (
+               SELECT ps.row_id FROM final.participation_segment ps
+               JOIN final.participation p ON p.participation_id = ps.participation_id
+               WHERE p.person_id = %s
+           )""",
+        (person_id,),
+    )
+    conn.execute(
+        """DELETE FROM final.segment_tech
+           WHERE row_id IN (
+               SELECT ps.row_id FROM final.participation_segment ps
+               JOIN final.participation p ON p.participation_id = ps.participation_id
+               WHERE p.person_id = %s
+           )""",
+        (person_id,),
+    )
+    conn.execute(
+        """DELETE FROM final.participation_segment
+           WHERE participation_id IN (SELECT participation_id FROM final.participation WHERE person_id = %s)""",
+        (person_id,),
+    )
+    conn.execute("DELETE FROM final.participation WHERE person_id = %s", (person_id,))
+
+    # 삭제된 참여 outbox 기록
+    for pid in deleted_ids:
+        rev = next_rev(pid)
+        payload = encode({"participation_id": pid, "person_id": person_id})
+        conn.execute(
+            """INSERT INTO ops.outbox
+                 (aggregate, aggregate_id, person_id, publish_revision, event_type, payload, payload_hash)
+               VALUES ('participation', %s, %s, %s, 'DELETE', %s::jsonb, %s)""",
+            (pid, person_id, rev, payload, _sha256(payload)),
+        )
+
+    cat_row = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()
+    catalog_rev = cat_row["revision"] if cat_row else None
+
+    for item in participations:
+        pid = item["participation_id"]
+        pre_hire = bool(item.get("pre_hire"))
+        project_id = item.get("project_id")
+        client_id = item.get("client_id")
+        domain_id = item.get("domain_id")
+        if not client_id or not domain_id or (not pre_hire and not project_id):
+            continue
+        p_start = _parse_date(item.get("period_start"))
+        p_end = _parse_date(item.get("period_end"))
+        p_dur = item.get("duration_months")
+        if (p_start is None or p_end is None) and (p_dur is None or p_dur <= 0):
+            continue
+        p_end_type = item.get("period_end_type") or "recorded"
+        if p_end_type not in ("recorded", "planned"):
+            p_end_type = "recorded"
+        rev = next_rev(pid) if pid in upserted_payloads else max(prev_revs.get(pid, 1), 1)
+
+        conn.execute(
+            """INSERT INTO final.participation
+                 (participation_id, person_id, pre_hire, project_id, program_id, client_id, domain_id,
+                  period_start, period_end, duration_months, period_end_type, publish_revision, published_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())""",
+            (pid, person_id, pre_hire, project_id, item.get("program_id"), client_id, domain_id,
+             p_start, p_end, p_dur, p_end_type, rev),
+        )
+
+        for seg_no, seg in enumerate(item.get("segments", []), start=1):
+            row_id = seg["row_id"]
+            src_rev = seg["source_revision"]
+            approved = approved_by_row.get(row_id)
+            if approved is None:
+                continue
+            sync_work_career(conn, row_id=row_id, revision=src_rev, result=approved, review_status="approved")
+            career = conn.execute(
+                "SELECT revision FROM work.career WHERE row_id = %s AND source_revision = %s",
+                (row_id, src_rev),
+            ).fetchone()
+            if career is None:
+                continue
+            snap_json = encode(approved)
+            approval_id = conn.execute(
+                """INSERT INTO final.approval
+                     (row_id, source_revision, career_revision, catalog_revision, approved_snapshot, snapshot_hash)
+                   VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                   RETURNING approval_id""",
+                (row_id, src_rev, career["revision"], catalog_rev, snap_json, _sha256(snap_json)),
+            ).fetchone()["approval_id"]
+
+            s_start = _parse_date(seg.get("period_start"))
+            s_end = _parse_date(seg.get("period_end"))
+            s_dur = seg.get("duration_months")
+            s_end_type = seg.get("period_end_type") or p_end_type
+            if s_end_type not in ("recorded", "planned"):
+                s_end_type = "recorded"
+
+            # 다른 person이나 이전 세그먼트에 같은 row_id가 남아 있지 않게 정리
+            conn.execute("DELETE FROM final.segment_role WHERE row_id = %s", (row_id,))
+            conn.execute("DELETE FROM final.segment_tech WHERE row_id = %s", (row_id,))
+            conn.execute("DELETE FROM final.participation_segment WHERE row_id = %s", (row_id,))
+
+            conn.execute(
+                """INSERT INTO final.participation_segment
+                     (row_id, approval_id, participation_id, segment_no, period_start, period_end,
+                      duration_months, period_end_type)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (row_id, approval_id, pid, seg_no, s_start, s_end, s_dur, s_end_type),
+            )
+            for role_id in seg.get("role_ids", []):
+                conn.execute(
+                    "INSERT INTO final.segment_role (row_id, role_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (row_id, role_id),
+                )
+            for tech_id in seg.get("tech_ids", []):
+                conn.execute(
+                    "INSERT INTO final.segment_tech (row_id, tech_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (row_id, tech_id),
+                )
+
+        if pid in upserted_payloads:
+            payload = upserted_payloads[pid]
+            conn.execute(
+                """INSERT INTO ops.outbox
+                     (aggregate, aggregate_id, person_id, publish_revision, event_type, payload, payload_hash)
+                   VALUES ('participation', %s, %s, %s, 'UPSERT', %s::jsonb, %s)""",
+                (pid, person_id, rev, payload, _sha256(payload)),
+            )

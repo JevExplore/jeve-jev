@@ -1,23 +1,22 @@
-"""API와 기존 정규화 엔진의 경계에서 상태 변경을 검사한다."""
+"""API와 기존 정규화 엔진의 경계에서 상태 변경을 검사한다 (PostgreSQL RDS 통합)."""
 import io
 import json
 import os
-import tempfile
 import unittest
 from importlib.util import find_spec
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 from jev_loop.run import quiet_dry_run
 from tests.test_jev_loop_project_row import RESOURCES, ROW
 
-if find_spec("fastapi") and find_spec("botocore") and (find_spec("httpx") or find_spec("httpx2")):
+if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (find_spec("httpx") or find_spec("httpx2")):
     from fastapi.testclient import TestClient
 
     from botocore.exceptions import ClientError
 
-    from app.db import Database
+    from app.db import Database, dsn_from_env
     from app.main import create_app
+    from app.rds_resources import load_resources_from_rds
     from app.s3_source import poll_sqs
     from app.services.normalization import ingest_profile
     from app.workers import api_mode, claim_job, database_from_env, finish_job, process_next
@@ -25,7 +24,23 @@ else:
     TestClient = None
 
 
+def _pg_available():
+    if not TestClient:
+        return False
+    db = Database(dsn_from_env(), min_size=1, max_size=2)
+    try:
+        with db.transaction(write=False) as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        return False
+    finally:
+        db.close()
+
+
+PG_READY = _pg_available()
 PERSON_ID = "V9999"
+TEST_PERSONS = ("V9999", "V9998")
 FIRST_ROW = dict(ROW, role="PM", tech="Java")
 SECOND_ROW = dict(FIRST_ROW, row_id="V9999-002", period="20240701 - 20240831")
 PROFILE_PATH = "/normalization/profiles/" + PERSON_ID
@@ -43,12 +58,107 @@ def ask_jev(state, questions):
     return quiet_dry_run(state, questions)
 
 
-@unittest.skipUnless(TestClient, "API 의존성과 httpx를 설치하면 실행합니다.")
+def _seed_test_masters(conn):
+    conn.execute(
+        """INSERT INTO master.domain (domain_id, name) VALUES
+             ('D1', '통신'), ('D2', '반도체'), ('D9', '지주')
+           ON CONFLICT (domain_id) DO NOTHING"""
+    )
+    conn.execute(
+        """INSERT INTO master.client (client_id, name, display_name, abbr, domain_id) VALUES
+             ('C1', 'SK텔레콤', 'SK텔레콤', 'SKT', 'D1'),
+             ('C2', 'SK하이닉스', 'SK하이닉스', NULL, 'D2'),
+             ('C9', 'SK', 'SK(주)', NULL, 'D9')
+           ON CONFLICT (client_id) DO NOTHING"""
+    )
+    conn.execute(
+        """INSERT INTO master.program (program_id, name, client_id, type) VALUES
+             ('B1', 'SKT 상담 AI 프로그램', 'C1', '일반')
+           ON CONFLICT (program_id) DO NOTHING"""
+    )
+    conn.execute(
+        """INSERT INTO master.project (project_id, name, client_id, domain_id, program_id, contract_start, contract_end) VALUES
+             ('P1', 'SKT 상담 AI 도입', 'C1', 'D1', 'B1', '2024-01-01', '2024-12-31'),
+             ('P2', 'SKT 망 고도화', 'C1', 'D1', NULL, '2024-03-01', '2024-09-30'),
+             ('P3', '하이닉스 MES 구축', 'C2', 'D2', NULL, '2024-01-01', '2024-12-31'),
+             ('P9', 'SK(주) 통신 플랫폼 운영', 'C9', 'D1', NULL, '2024-01-01', '2024-12-31')
+           ON CONFLICT (project_id) DO NOTHING"""
+    )
+    conn.execute(
+        """INSERT INTO master.tech (tech_id, name, category) VALUES
+             ('S0041', 'Java', '언어'),
+             ('S0070', 'Oracle', 'DB')
+           ON CONFLICT (tech_id) DO NOTHING"""
+    )
+    conn.execute(
+        """INSERT INTO master.role (role_id, name, role_group, full_name, ko_name) VALUES
+             ('R0001', 'PM', 'MGMT', 'Project Manager', '프로젝트 관리자'),
+             ('R0003', '개발자', 'DEV', 'Developer', '개발자')
+           ON CONFLICT (role_id) DO NOTHING"""
+    )
+    conn.execute(
+        """INSERT INTO dictionary.catalog (catalog_id, revision) VALUES (1, 1)
+           ON CONFLICT (catalog_id) DO NOTHING"""
+    )
+    for entity_type, col, alias_key, alias_text, target_id in (
+        ("client", "client_id", "skt", "SKT", "C1"),
+        ("tech", "tech_id", "java", "Java", "S0041"),
+        ("role", "role_id", "pm", "PM", "R0001"),
+    ):
+        exists = conn.execute(
+            "SELECT 1 FROM dictionary.rule_version WHERE entity_type = %s AND alias_key = %s AND origin = 'baseline'",
+            (entity_type, alias_key),
+        ).fetchone()
+        if exists is None:
+            rule_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+            conn.execute(
+                f"""INSERT INTO dictionary.rule_version
+                      (rule_id, revision, entity_type, alias_key, alias_text, {col}, origin, status)
+                    VALUES (%s, 1, %s, %s, %s, %s, 'baseline', 'active')""",
+                (rule_id, entity_type, alias_key, alias_text, target_id),
+            )
+
+
+def _reset_test_state(conn):
+    conn.execute(
+        """TRUNCATE jev_api.outbox, jev_api.participations, jev_api.decision_log, jev_api.review_tasks,
+                    jev_api.row_results, jev_api.row_jobs, jev_api.source_rows, jev_api.profiles
+           RESTART IDENTITY CASCADE"""
+    )
+    conn.execute("DELETE FROM final.segment_role WHERE row_id LIKE 'V999%%'")
+    conn.execute("DELETE FROM final.segment_tech WHERE row_id LIKE 'V999%%'")
+    conn.execute("DELETE FROM final.participation_segment WHERE row_id LIKE 'V999%%'")
+    conn.execute("DELETE FROM final.participation WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM final.approval WHERE row_id LIKE 'V999%%'")
+    conn.execute("DELETE FROM work.career WHERE row_id LIKE 'V999%%'")
+    conn.execute('DELETE FROM source."row" WHERE person_id = ANY(%s)', (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM ops.outbox WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM identity.person WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM dictionary.rule_version WHERE origin <> 'baseline'")
+    conn.execute(
+        """DELETE FROM dictionary.rule r
+           WHERE NOT EXISTS (SELECT 1 FROM dictionary.rule_version v WHERE v.rule_id = r.rule_id)"""
+    )
+
+
+@unittest.skipUnless(PG_READY, "API 의존성(psycopg/fastapi/httpx)과 로컬 PostgreSQL이 필요합니다.")
 class FastApiFlow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.db = Database(dsn_from_env(), min_size=1, max_size=4)
+        cls.db.initialize()
+        with cls.db.transaction() as conn:
+            _seed_test_masters(conn)
+
+    @classmethod
+    def tearDownClass(cls):
+        with cls.db.transaction() as conn:
+            _reset_test_state(conn)
+        cls.db.close()
+
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.db = Database(Path(directory.name) / "api.sqlite3")
+        with self.db.transaction() as conn:
+            _reset_test_state(conn)
         client = TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES))
         self.client = client.__enter__()
         self.addCleanup(client.__exit__, None, None, None)
@@ -184,16 +294,22 @@ class FastApiFlow(unittest.TestCase):
         finish_job(self.db, first_worker, error="test")
         self.assertEqual(claim_job(self.db)["row_id"], "V9999-002")
 
-    def test_demo_database_is_separate_even_for_an_explicit_dry_run(self):
-        demo_file = self.db.path.with_name("demo.sqlite3")
+    def test_dsn_from_env_parses_spring_datasource_and_sslmode(self):
         with patch.dict(os.environ, {
-            "JEVE_API_MODE": "live", "JEVE_API_DB": str(self.db.path), "JEVE_API_DEMO_DB": str(demo_file),
-        }):
-            self.assertEqual(database_from_env().path, self.db.path)
-            self.assertEqual(database_from_env(api_mode(dry_run=True)).path, demo_file)
-            with patch.dict(os.environ, {"JEVE_API_DEMO_DB": str(self.db.path)}):
-                with self.assertRaises(ValueError):
-                    database_from_env(api_mode(dry_run=True))
+            "JEVE_DATABASE_URL": "",
+            "DATABASE_URL": "",
+            "SPRING_DATASOURCE_URL": "jdbc:postgresql://rds.example.internal:5432/jeve",
+            "PGUSER": "jeve_app",
+            "PGPASSWORD": "secret",
+            "PGSSLMODE": "require",
+        }, clear=False):
+            self.assertEqual(
+                dsn_from_env(),
+                "postgresql://jeve_app:secret@rds.example.internal:5432/jeve?sslmode=require",
+            )
+            self.assertEqual(api_mode(dry_run=True), "demo")
+            db = database_from_env()
+            self.assertIn("rds.example.internal:5432/jeve", db.dsn)
 
     def test_correction_request_blocks_edits_to_other_branches(self):
         self.submit(FIRST_ROW)
@@ -368,8 +484,13 @@ class FastApiFlow(unittest.TestCase):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
         self.process()
         with self.db.transaction() as connection:     # Jev 등록이 다른 코드와 부딪혀 막힌 표기
-            connection.execute("""INSERT INTO dictionary_rules (kind, alias_key, item_id, origin, status, reason)
-                                  VALUES ('role', '영문 약칭 확인', NULL, 'jev', 'blocked', '코드가 갈림')""")
+            rule_id = connection.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+            connection.execute(
+                """INSERT INTO dictionary.rule_version
+                     (rule_id, revision, entity_type, alias_key, alias_text, origin, status, block_reason)
+                   VALUES (%s, 1, 'role', '영문 약칭 확인', '영문 약칭 확인', 'jev', 'blocked', 'CONFLICT')""",
+                (rule_id,),
+            )
         card, = self.client.get("/reviews").json()
         refused = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
         self.assertEqual(refused.status_code, 409)
@@ -477,3 +598,67 @@ class FastApiFlow(unittest.TestCase):
                 "item_ids": ["R0003"], "register_alias": True})
             self.assertEqual(refused.status_code, 409)
             self.assertEqual(client.get("/normalization/dictionary").json()["rules"], [])
+
+    # ------------------------------------------------------------ #46 RDS(PostgreSQL) 통합 검증
+    def test_load_resources_from_rds_matches_master_and_dictionary_tables(self):
+        loaded = load_resources_from_rds(self.db)
+        masters = loaded["client_project"]["masters"]
+        self.assertEqual(masters["client_name"]["C1"], "SK텔레콤")
+        self.assertEqual(masters["project_by_id"]["P1"]["start_date"], "20240101")
+        self.assertEqual(masters["project_by_id"]["P1"]["end_date"], "20241231")
+        self.assertEqual(masters["program_of"]["P1"], "B1")
+        self.assertEqual(loaded["client_project"]["dictionary"]["skt"], "C1")
+        self.assertEqual(loaded["tech"]["dictionary"]["java"], "S0041")
+        self.assertEqual(loaded["role"]["dictionary"]["pm"], "R0001")
+        self.assertIn("S0041 Java", loaded["tech"]["catalog"])
+        self.assertIn("R0001 PM", loaded["role"]["catalog"])
+
+    def test_approval_syncs_canonical_rds_tables_v6_alias_and_v8_duration(self):
+        with self.db.transaction(write=False) as conn:
+            before_cat = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()["revision"]
+
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        resp = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        with self.db.transaction(write=False) as conn:
+            person = conn.execute("SELECT person_id FROM identity.person WHERE person_id = %s", (PERSON_ID,)).fetchone()
+            self.assertIsNotNone(person)
+
+            src_row = conn.execute('SELECT row_id, source_revision FROM source."row" WHERE row_id = %s', (FIRST_ROW["row_id"],)).fetchone()
+            self.assertEqual((src_row["row_id"], src_row["source_revision"]), (FIRST_ROW["row_id"], 1))
+
+            career = conn.execute(
+                "SELECT review_status, duration_months FROM work.career WHERE row_id = %s AND source_revision = 1",
+                (FIRST_ROW["row_id"],),
+            ).fetchone()
+            self.assertEqual(career["review_status"], "approved")
+            self.assertGreater(career["duration_months"], 0)
+
+            part = conn.execute(
+                """SELECT participation_id, project_id, client_id, domain_id, program_id, duration_months
+                   FROM final.participation WHERE person_id = %s""",
+                (PERSON_ID,),
+            ).fetchone()
+            self.assertEqual((part["participation_id"], part["project_id"], part["client_id"], part["domain_id"], part["program_id"]),
+                             (FIRST_ROW["row_id"], "P1", "C1", "D1", "B1"))
+            self.assertGreater(part["duration_months"], 0)  # V8 trg_fill_duration_months 트리거 검증
+
+            roles = [r["role_id"] for r in conn.execute("SELECT role_id FROM final.segment_role WHERE row_id = %s", (FIRST_ROW["row_id"],)).fetchall()]
+            techs = [r["tech_id"] for r in conn.execute("SELECT tech_id FROM final.segment_tech WHERE row_id = %s", (FIRST_ROW["row_id"],)).fetchall()]
+            self.assertEqual(roles, ["R0003"])
+            self.assertEqual(techs, ["S0041"])
+
+            outbox = conn.execute("SELECT event_type, aggregate_id FROM ops.outbox WHERE person_id = %s", (PERSON_ID,)).fetchall()
+            self.assertEqual([(o["event_type"], o["aggregate_id"]) for o in outbox], [("UPSERT", FIRST_ROW["row_id"])])
+
+            rv = conn.execute(
+                "SELECT alias_text, role_id, origin FROM dictionary.rule_version WHERE entity_type = 'role' AND origin = 'user2'"
+            ).fetchone()
+            self.assertEqual((rv["alias_text"], rv["role_id"], rv["origin"]), ("영문 약칭 확인", "R0003", "user2"))
+
+            after_cat = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()["revision"]
+            self.assertEqual(after_cat, before_cat + 1)
+
