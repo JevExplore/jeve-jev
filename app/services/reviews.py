@@ -72,8 +72,16 @@ def parse_cursor(cursor):
 
 
 def list_reviews(db, person_id, status, limit, offset, cursor=None):
-    """카드 목록과 다음 커서. 커서를 쓰면 task_id 순으로 이어 읽는다 (#37)."""
+    """카드 목록, 다음 커서, 조건(status·person_id) 기준 현재 전체 건수를 반환한다 (#37, #49)."""
     with db.transaction(write=False) as connection:
+        total_count = connection.execute(
+            """SELECT COUNT(*) AS cnt
+               FROM jev_api.review_tasks AS tasks
+               JOIN jev_api.source_rows AS source USING (row_id, revision)
+               JOIN jev_api.row_results AS results USING (row_id, revision)
+               WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)""",
+            (status, person_id, person_id),
+        ).fetchone()["cnt"]
         if offset:
             records = connection.execute(
                 REVIEW_QUERY + """
@@ -82,7 +90,7 @@ def list_reviews(db, person_id, status, limit, offset, cursor=None):
                 """,
                 (status, person_id, person_id, limit, offset),
             ).fetchall()
-            return [review_response(record) for record in records], None
+            return [review_response(record) for record in records], None, total_count
         if cursor is None:
             snapshot = connection.execute(
                 "SELECT COALESCE(MAX(task_id), 0) AS max_id FROM jev_api.review_tasks"
@@ -100,7 +108,7 @@ def list_reviews(db, person_id, status, limit, offset, cursor=None):
         ).fetchall()
     page = [review_response(record) for record in records[:limit]]
     next_cursor = f"{snapshot}.{page[-1]['task_id']}" if len(records) > limit else None
-    return page, next_cursor
+    return page, next_cursor, total_count
 
 
 def open_review(db, row_id, source_revision, branch):
