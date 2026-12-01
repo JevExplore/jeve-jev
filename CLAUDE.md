@@ -17,6 +17,7 @@ JevE 과제 6의 **정규화 파이프라인** 저장소 (`JevExplore/jeve-jev`)
 - 기존 `jev_loop/`와 `normalizer/`는 Python 표준 라이브러리만 쓴다. 웹 백엔드 `app/`의 의존성은 `requirements-api.txt`에 따로 둔다.
 - 데이터(raw, master, 정답), `.env`, `output/`, `cache/`, `docs/`는 커밋하지 않는다. 예시 데이터와 멘토링 자료는 외부 공유 금지
 - **[확정]** 은 팀이 정한 것, **[제안]** 은 합의 전이다. 제안을 확정처럼 쓰지 않는다
+- 모든 작업 브랜치와 PR의 기본 대상 브랜치는 `main`이다(`main` 머지 시 `.github/workflows/deploy.yml`이 dev EKS에 배포한다)
 
 ## 명령
 

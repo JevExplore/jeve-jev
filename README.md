@@ -17,7 +17,7 @@ V0001-009 "TA" 20040202 - 20040430  +  V0001-010 "PL" 20040501 - 20040531  →  
 
 ## FastAPI 백엔드
 
-`Feat/3-fastApiServer`은 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 공용 RDS(PostgreSQL)에 기록한다(작업 큐·검토 카드는 `jev_api` 스키마, 정식 데이터·대기열은 `identity`/`source`/`work`/`final`/`ops` 스키마). 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
+FastAPI 백엔드(`app/`, `main` 브랜치)는 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 공용 RDS(PostgreSQL)에 기록한다(작업 큐·검토 카드는 `jev_api` 스키마, 정식 데이터·대기열은 `identity`/`source`/`work`/`final`/`ops` 스키마). 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
 
 ```mermaid
 flowchart LR
@@ -48,7 +48,7 @@ flowchart LR
 Python 3.10 이상을 사용한다. 팀 공용 `n_data`를 저장소와 같은 상위 폴더에 두거나 `JEVE_DATA_DIR`에 경로를 직접 지정한다.
 
 ```bash
-git clone --branch Feat/3-fastApiServer https://github.com/JevExplore/jeve-jev.git
+git clone https://github.com/JevExplore/jeve-jev.git
 cd jeve-jev
 python3 -m venv .venv
 source .venv/bin/activate
