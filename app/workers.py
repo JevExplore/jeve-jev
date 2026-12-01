@@ -101,7 +101,7 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
             review_status="pending" if has_issues else "auto",
         )
         if resources is not None:
-            for kind, text, item_id in jev_entries(result):
+            for kind, text, item_id in sorted(jev_entries(result)):
                 register_alias(connection, resources, kind, text, item_id, "jev", row_id=job["row_id"])
         if is_approved(result):
             rebuild_participations(connection, job["person_id"])
