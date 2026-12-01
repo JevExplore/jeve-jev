@@ -559,14 +559,25 @@ class FastApiFlow(unittest.TestCase):
         for _ in rows:
             self.process()
         first = self.client.get("/reviews", params={"limit": 1})
+        self.assertEqual(first.headers["X-Total-Count"], "3")
         cursor = first.headers["X-Next-Cursor"]
         card, = first.json()
         self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)   # 앞 카드가 처리됨
         second = self.client.get("/reviews", params={"limit": 1, "cursor": cursor})
+        self.assertEqual(second.headers["X-Total-Count"], "2")
         third = self.client.get("/reviews", params={"limit": 1, "cursor": second.headers["X-Next-Cursor"]})
         self.assertEqual([c["row_id"] for c in second.json() + third.json()], ["V9999-002", "V9999-003"])
         self.assertNotIn("X-Next-Cursor", third.headers)
         self.assertEqual(self.client.get("/reviews", params={"cursor": "bad"}).status_code, 422)
+
+        # offset과 person_id/status 필터에도 limit과 무관하게 조건 전체 건수 반환 (#49)
+        by_offset = self.client.get("/reviews", params={"limit": 1, "offset": 1})
+        self.assertEqual(len(by_offset.json()), 1)
+        self.assertEqual(by_offset.headers["X-Total-Count"], "2")
+        resolved = self.client.get("/reviews", params={"status": "resolved", "limit": 1})
+        self.assertEqual(resolved.headers["X-Total-Count"], "1")
+        other_person = self.client.get("/reviews", params={"person_id": "V9998", "limit": 1})
+        self.assertEqual(other_person.headers["X-Total-Count"], "0")
 
     # ------------------------------------------------------------ #32 보안과 정합성
     def test_internal_token_is_required_except_health(self):
