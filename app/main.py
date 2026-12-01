@@ -9,8 +9,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from jev_loop.data import load_env
-from jev_loop.project_row import load_resources
 
+from app.rds_resources import load_resources_from_rds
 from app.routers.normalization import router as normalization_router
 from app.routers.reviews import admin_router, router as reviews_router
 from app.workers import database_from_env
@@ -20,7 +20,7 @@ INTERNAL_TOKEN_HEADER = "X-Internal-Token"
 OPEN_PATHS = {"/health"}   # 쿠버네티스 probe
 
 
-def create_app(db=None, get_resources=load_resources, internal_token=None):
+def create_app(db=None, get_resources=None, internal_token=None):
     """internal_token이 없으면 환경변수 INTERNAL_API_TOKEN(Spring과 같은 값)을 쓴다.
 
     값이 있으면 /health 말고는 X-Internal-Token이 같아야 받는다. 검토 결정의 actor는 이 토큰을 가진
@@ -28,16 +28,23 @@ def create_app(db=None, get_resources=load_resources, internal_token=None):
     """
     @asynccontextmanager
     async def lifespan(application):
-        if db is None:
+        owned_db = db is None
+        if owned_db:
             load_env()
         database = db if db is not None else database_from_env()
         database.initialize()
         application.state.db = database
-        application.state.get_resources = get_resources
+        application.state.get_resources = (
+            get_resources if get_resources is not None else (lambda: load_resources_from_rds(database))
+        )
         application.state.internal_token = internal_token or os.getenv("INTERNAL_API_TOKEN", "").strip() or None
         if application.state.internal_token is None:
             LOGGER.warning("INTERNAL_API_TOKEN이 없어 내부 토큰 확인 없이 받음 (로컬 개발용)")
-        yield
+        try:
+            yield
+        finally:
+            if owned_db:
+                database.close()
 
     application = FastAPI(title="JevE 정규화 API", lifespan=lifespan)
 

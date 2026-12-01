@@ -17,7 +17,7 @@ V0001-009 "TA" 20040202 - 20040430  +  V0001-010 "PL" 20040501 - 20040531  →  
 
 ## FastAPI 백엔드
 
-`Feat/3-fastApiServer`은 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 RDB에 기록한다. 현재 팀 통합용 저장소는 SQLite다. 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
+`Feat/3-fastApiServer`은 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 공용 RDS(PostgreSQL)에 기록한다(작업 큐·검토 카드는 `jev_api` 스키마, 정식 데이터·대기열은 `identity`/`source`/`work`/`final`/`ops` 스키마). 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
 
 ```mermaid
 flowchart LR
@@ -59,7 +59,7 @@ export JEVE_API_MODE=demo
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-다른 터미널에서도 같은 가상환경과 세 환경변수를 설정하고 `python -m app.workers`를 실행한다. 데모 모드에서는 Jev 질문에 판단 불가를 반환하므로 사전, RDB, 검토 흐름을 확인할 수 있다. 실제 Jev로 판정할 때는 양쪽을 `JEVE_API_MODE=live`로 실행하고 워커에 Jev 키를 설정한다. 워커의 기본 프롬프트는 브랜치 2와 같은 `v2.2-en / cp4`다. 이전 한국어 판을 비교할 때는 워커에 `--lang ko`를 준다. 데모 DB 기본값은 `output/fastapi-demo.sqlite3`, 실제 판정용은 `output/fastapi.sqlite3`이다. 경로 변경은 각각 `JEVE_API_DEMO_DB`, `JEVE_API_DB`로 하고 같은 모드의 프로세스에는 같은 절대 경로를 사용한다.
+다른 터미널에서도 같은 가상환경과 환경변수를 설정하고 `python -m app.workers`를 실행한다. 데모 모드에서는 Jev 질문에 판단 불가를 반환하므로 사전, RDB, 검토 흐름을 확인할 수 있다. 실제 Jev로 판정할 때는 양쪽을 `JEVE_API_MODE=live`로 실행하고 워커에 Jev 키를 설정한다. 워커의 기본 프롬프트는 브랜치 2와 같은 `v2.2-en / cp4`다. 이전 한국어 판을 비교할 때는 워커에 `--lang ko`를 준다. DB 연결은 `JEVE_DATABASE_URL`, `DATABASE_URL`, 또는 `SPRING_DATASOURCE_URL`(`jdbc:` 자동 제거) + `PGUSER`/`PGPASSWORD`/`PGSSLMODE`로 지정하며, 로컬 개발 기본값은 `postgresql://jeve:jeve@127.0.0.1:5432/jeve`다(`live` 모드에서는 DB 환경변수가 없으면 즉시 실패한다).
 
 ```bash
 curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
@@ -106,7 +106,12 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
 
 **내부 호출 토큰.** 환경변수 `INTERNAL_API_TOKEN`(Spring과 같은 값)이 있으면 `/health` 말고는 `X-Internal-Token`이 같아야 받고, 다르면 `401`이다. 검토 결정의 `actor`는 이 토큰을 가진 Spring이 로그인한 계정으로 넣은 값이다. 값이 없으면(로컬 개발) 확인하지 않고 경고만 남긴다.
 
-운영 연결에는 RDS PostgreSQL 마이그레이션, Spring Boot 인증과 내부 API 연결, SQS와 IAM 설정, Neo4j 소비자가 필요하다. 현재 API는 로컬 통합용으로 실행한다. 실제 AWS와 Neo4j를 붙이기 전에는 [통합 검증 순서](DESIGN.md#통합-검증-순서)를 따른다. 초기 로컬 실험에서 만든 SQLite 파일을 재사용한다면 과거 단일 이벤트에는 구간 버전이 빠질 수 있으므로, 최신 계약으로 시연할 때는 새 데모 DB에 원천을 접수한다.
+**공용 RDS 전환 및 초기 적재 절차.** 정식 GraphDB 전달 대기열은 ERD의 `ops.outbox`이며, `jev_api.outbox`(`/normalization/outbox*`)는 기존 호환용으로 유지한다(Neo4j consumer 전환 후 제거 예정). `final.person_tech`(`HAS_SKILL`) 재계산은 후속 단계에서 추가한다. 기존 dev RDS에 확정 데이터가 이미 있는 상태에서 처음 배포할 때는 다음과 같이 진행한다.
+
+1. 배포 전 dev RDS 백업 (`pg_dump` `-n identity -n source -n work -n final -n ops -n dictionary`).
+2. `JEVE_SYNC_FINAL_RDS=false` 상태로 배포해 기존 `final.*` 데이터를 보호한다.
+3. 저장된 판정 재생 방식(Jev 재호출 없음, 기존 확정 결과와 동일 유지)으로 200명 프로필을 채워 `jev_api.row_results`를 구성한다. (참고: `live` 재판정으로 채울 경우 `work.career`는 새 판정으로 갱신되며 `revision`이 +1 된다.)
+4. 건수 대조(`final.participation` 3,782건, `final.participation_segment` 4,300건, `work.career` 4,300건) 확인 후 `JEVE_SYNC_FINAL_RDS=true`로 전환한다.
 
 ```bash
 python -m pip install 'httpx>=0.27,<1'
