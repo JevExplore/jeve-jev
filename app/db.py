@@ -2,7 +2,7 @@
 import json
 import os
 from contextlib import contextmanager
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -136,17 +136,23 @@ def dsn_from_env():
             query["sslmode"] = sslmode
         netloc = parts.netloc
         if user and "@" not in netloc:
-            cred = f"{user}:{password}" if password else user
+            q_user = quote(user, safe="")
+            cred = f"{q_user}:{quote(password, safe='')}" if password else q_user
             netloc = f"{cred}@{netloc}"
         return urlunsplit((parts.scheme, netloc, parts.path, urlencode(query), parts.fragment))
 
-    host = os.getenv("PGHOST", "127.0.0.1").strip()
+    host = os.getenv("PGHOST", "").strip()
+    if not host and os.getenv("JEVE_API_MODE", "").strip().lower() == "live":
+        raise RuntimeError(
+            "live 모드에서는 DB 접속 환경변수(JEVE_DATABASE_URL, DATABASE_URL, SPRING_DATASOURCE_URL 또는 PGHOST)가 필요합니다."
+        )
+    host = host or "127.0.0.1"
     port = os.getenv("PGPORT", "5432").strip()
     dbname = os.getenv("PGDATABASE", "jeve").strip()
-    user = user or "jeve"
-    password = password or "jeve"
+    q_user = quote(user or "jeve", safe="")
+    q_pass = quote(password or "jeve", safe="")
     query = {"sslmode": sslmode} if sslmode else {}
-    return urlunsplit(("postgresql", f"{user}:{password}@{host}:{port}", f"/{dbname}", urlencode(query), ""))
+    return urlunsplit(("postgresql", f"{q_user}:{q_pass}@{host}:{port}", f"/{dbname}", urlencode(query), ""))
 
 
 class Database:
@@ -193,7 +199,11 @@ TARGET_COLUMN = {"client": "client_id", "tech": "tech_id", "role": "role_id"}
 
 LATEST_RULES_SQL = """
 SELECT v.rule_id, v.revision, v.entity_type AS kind, v.alias_key, v.alias_text,
-       COALESCE(v.client_id, v.tech_id, v.role_id) AS item_id,
+       CASE v.entity_type
+           WHEN 'client' THEN v.client_id
+           WHEN 'tech' THEN v.tech_id
+           WHEN 'role' THEN v.role_id
+       END AS item_id,
        v.origin, v.status, v.block_reason, v.conditions, v.created_at
   FROM dictionary.rule_version v
  WHERE v.entity_type IN ('client', 'tech', 'role')
@@ -262,8 +272,12 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
             raise AliasConflict(f"'{text}'는 시작 사전에서 문맥이 있어야 정하는 표기라 사전에 넣지 않습니다. 승인만 하세요.")
         return "skipped"
 
+    # 같은 (kind, key)에 대한 동시 등록 시 중복 dictionary.rule 생성 방지
+    connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"dict:{kind}:{key}",))
+
     column = TARGET_COLUMN[kind]
-    meta = encode({k: v for k, v in (("row_id", row_id), ("task_id", task_id), ("actor", actor)) if v is not None})
+    meta_fields = {k: v for k, v in (("row_id", row_id), ("task_id", task_id), ("actor", actor)) if v is not None}
+    meta = encode({"meta": meta_fields} if meta_fields else {})
     existing = connection.execute(
         LATEST_RULES_SQL + " AND v.entity_type = %s AND v.alias_key = %s ORDER BY v.created_at DESC LIMIT 1",
         (kind, key),

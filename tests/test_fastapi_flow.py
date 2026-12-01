@@ -662,3 +662,110 @@ class FastApiFlow(unittest.TestCase):
             after_cat = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()["revision"]
             self.assertEqual(after_cat, before_cat + 1)
 
+    def test_dsn_encodes_special_password_and_fails_in_live_without_db_env(self):
+        with patch.dict(os.environ, {
+            "JEVE_DATABASE_URL": "",
+            "DATABASE_URL": "",
+            "SPRING_DATASOURCE_URL": "jdbc:postgresql://rds.example.internal:5432/jeve",
+            "PGUSER": "jeve_app",
+            "PGPASSWORD": "p@ss:w/rd?#%",
+            "PGSSLMODE": "require",
+        }, clear=False):
+            self.assertEqual(
+                dsn_from_env(),
+                "postgresql://jeve_app:p%40ss%3Aw%2Frd%3F%23%25@rds.example.internal:5432/jeve?sslmode=require",
+            )
+        with patch.dict(os.environ, {
+            "JEVE_API_MODE": "live",
+            "JEVE_DATABASE_URL": "",
+            "DATABASE_URL": "",
+            "SPRING_DATASOURCE_URL": "",
+            "PGHOST": "",
+        }, clear=False):
+            with self.assertRaises(RuntimeError):
+                dsn_from_env()
+
+    def test_person_upsert_preserves_existing_real_name_and_dates(self):
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO identity.person (person_id, person_name, start_year, ax_start_year, revision)
+                   VALUES (%s, '홍길동', '2018-03-01', '2020-01-01', 5)""",
+                (PERSON_ID,),
+            )
+        # 이름과 start_year가 없는 프로필을 접수해도 기존 실명·입사일이 덮어쓰이지 않고 revision도 유지됨
+        self.submit(FIRST_ROW)
+        with self.db.transaction(write=False) as conn:
+            row = conn.execute(
+                "SELECT person_name, start_year, ax_start_year, revision FROM identity.person WHERE person_id = %s",
+                (PERSON_ID,),
+            ).fetchone()
+        self.assertEqual(row["person_name"], "홍길동")
+        self.assertEqual(row["start_year"].isoformat(), "2018-03-01")
+        self.assertEqual(row["ax_start_year"].isoformat(), "2020-01-01")
+        self.assertEqual(row["revision"], 5)
+
+    def test_final_sync_flag_preserves_existing_final_and_emits_delete_when_enabled(self):
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO identity.person (person_id, person_name, start_year, ax_start_year)
+                   VALUES (%s, '기존인력', '2019-01-01', '2020-01-01')""",
+                (PERSON_ID,),
+            )
+            conn.execute(
+                """INSERT INTO final.participation
+                     (participation_id, person_id, pre_hire, project_id, program_id, client_id, domain_id,
+                      period_start, period_end, duration_months, period_end_type, publish_revision)
+                   VALUES ('V9999-LEGACY', %s, FALSE, 'P2', NULL, 'C1', 'D1',
+                           '2024-03-01', '2024-06-30', 4, 'recorded', 1)""",
+                (PERSON_ID,),
+            )
+
+        # JEVE_SYNC_FINAL_RDS=false일 때는 기존 final.participation이 그대로 유지됨
+        with patch.dict(os.environ, {"JEVE_SYNC_FINAL_RDS": "false"}):
+            self.submit(FIRST_ROW)
+            self.process()
+        with self.db.transaction(write=False) as conn:
+            ids = [r["participation_id"] for r in conn.execute(
+                "SELECT participation_id FROM final.participation WHERE person_id = %s", (PERSON_ID,)
+            ).fetchall()]
+        self.assertEqual(ids, ["V9999-LEGACY"])
+
+        # JEVE_SYNC_FINAL_RDS=true로 전환해 재계산하면 사라진 기존 참여에 대한 DELETE가 ops.outbox에 기록됨
+        from app.services.publication import rebuild_participations
+        with patch.dict(os.environ, {"JEVE_SYNC_FINAL_RDS": "true"}):
+            with self.db.transaction() as conn:
+                rebuild_participations(conn, PERSON_ID)
+        with self.db.transaction(write=False) as conn:
+            outbox = [
+                (r["event_type"], r["aggregate_id"])
+                for r in conn.execute(
+                    "SELECT event_type, aggregate_id FROM ops.outbox WHERE person_id = %s ORDER BY event_id",
+                    (PERSON_ID,),
+                ).fetchall()
+            ]
+        self.assertIn(("DELETE", "V9999-LEGACY"), outbox)
+
+    def test_concurrent_rebuild_participations_serializes_cleanly(self):
+        import concurrent.futures
+        from app.services.publication import rebuild_participations
+
+        self.submit(FIRST_ROW)
+        self.process()
+
+        def run_rebuild():
+            with self.db.transaction() as conn:
+                rebuild_participations(conn, PERSON_ID)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(run_rebuild)
+            f2 = pool.submit(run_rebuild)
+            f1.result()
+            f2.result()
+
+        with self.db.transaction(write=False) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM final.participation WHERE person_id = %s", (PERSON_ID,)
+            ).fetchone()["cnt"]
+        self.assertEqual(count, 1)
+
+

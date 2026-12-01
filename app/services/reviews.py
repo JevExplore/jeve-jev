@@ -429,7 +429,8 @@ def list_changes(db, get_resources, limit=50, before=None):
             LATEST_RULES_SQL + " AND v.origin <> 'baseline'"
         ).fetchall():
             branch = {"client": "client_project"}.get(rule["kind"], rule["kind"])
-            meta = rule["conditions"] if isinstance(rule["conditions"], dict) else {}
+            cond = rule["conditions"] if isinstance(rule["conditions"], dict) else {}
+            meta = cond.get("meta") if isinstance(cond.get("meta"), dict) else {}
             events.append({"id": f"dictionary:{rule['rule_id']}", "at": _iso(rule["created_at"]), "branch": branch,
                            "source": "dictionary",
                            "action": "alias_add" if rule["status"] == "active" else "alias_block",

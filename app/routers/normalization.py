@@ -145,7 +145,8 @@ def list_dictionary_rules(request: Request, kind: str | None = None, status: str
         rows = connection.execute(sql, params).fetchall()
     result = []
     for row in rows:
-        meta = row["conditions"] if isinstance(row["conditions"], dict) else {}
+        cond = row["conditions"] if isinstance(row["conditions"], dict) else {}
+        meta = cond.get("meta") if isinstance(cond.get("meta"), dict) else {}
         result.append({
             "rule_id": str(row["rule_id"]),
             "kind": row["kind"],

@@ -29,9 +29,11 @@ spec:
             - name: http
               containerPort: 8000
           env:
-            - { name: TZ,               value: "Asia/Seoul" }
-            - { name: JEVE_API_MODE,    value: "live" }
-            - { name: PGSSLMODE,        value: "require" }
+            - { name: TZ,                  value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,       value: "live" }
+            - { name: PGSSLMODE,           value: "require" }
+            # 초기 200명 재접수로 jev_api.row_results 채운 뒤 건수 대조 후 "true"로 전환
+            - { name: JEVE_SYNC_FINAL_RDS, value: "false" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
@@ -56,9 +58,10 @@ spec:
           # SQS 미사용(SKALA 제약): RDS(PostgreSQL) 큐를 1초마다 폴링해 정규화 작업 처리
           command: ["python", "-m", "app.workers"]
           env:
-            - { name: TZ,               value: "Asia/Seoul" }
-            - { name: JEVE_API_MODE,    value: "live" }
-            - { name: PGSSLMODE,        value: "require" }
+            - { name: TZ,                  value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,       value: "live" }
+            - { name: PGSSLMODE,           value: "require" }
+            - { name: JEVE_SYNC_FINAL_RDS, value: "false" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }

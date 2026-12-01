@@ -1,9 +1,12 @@
 """정규화 접수·판정·확정 결과를 정식 RDS ERD 테이블(identity, source, work, final, ops)에 동기화한다."""
 import datetime
 import hashlib
+import logging
 import os
 
 from app.db import encode
+
+log = logging.getLogger(__name__)
 
 
 def _sha256(text):
@@ -24,24 +27,45 @@ def _parse_date(value):
         return None
 
 
+def final_sync_enabled():
+    """초기 200명 재접수 전까지 기존 dev final.* 덮어쓰기를 막는 환경변수 스위치."""
+    return os.getenv("JEVE_SYNC_FINAL_RDS", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
 def sync_person_and_document(conn, profile, *, source_key=None, source_version=None):
-    """identity.person과 source.document를 upsert하고 source_id를 반환한다."""
+    """identity.person과 source.document를 upsert하고 source_id를 반환한다.
+
+    기존 person의 실명·입사일은 프로필에 값이 없을 때 기본값으로 덮어쓰지 않고 유지하며,
+    실제 값이 바뀐 경우에만 revision을 +1 한다.
+    """
     person_id = profile["person_id"]
-    person_name = (profile.get("person_name") or profile.get("name") or person_id)[:100]
+    raw_name = (profile.get("person_name") or profile.get("name") or "").strip()[:100] or None
+    raw_start = _parse_date(profile.get("start_year"))
+    raw_ax = _parse_date(profile.get("ax_start_year"))
+
     default_date = datetime.date(2000, 1, 1)
-    start_year = _parse_date(profile.get("start_year")) or default_date
-    ax_start_year = _parse_date(profile.get("ax_start_year")) or start_year
+    insert_name = raw_name or person_id[:100]
+    insert_start = raw_start or default_date
+    insert_ax = raw_ax or insert_start
 
     conn.execute(
         """INSERT INTO identity.person (person_id, person_name, start_year, ax_start_year, revision, updated_at)
            VALUES (%s, %s, %s, %s, 1, now())
            ON CONFLICT (person_id) DO UPDATE
-           SET person_name = EXCLUDED.person_name,
-               start_year = EXCLUDED.start_year,
-               ax_start_year = EXCLUDED.ax_start_year,
-               revision = identity.person.revision + 1,
-               updated_at = now()""",
-        (person_id, person_name, start_year, ax_start_year),
+           SET person_name   = COALESCE(%s, identity.person.person_name),
+               start_year    = COALESCE(%s, identity.person.start_year),
+               ax_start_year = COALESCE(%s, identity.person.ax_start_year),
+               revision      = identity.person.revision + 1,
+               updated_at    = now()
+           WHERE (identity.person.person_name, identity.person.start_year, identity.person.ax_start_year)
+                 IS DISTINCT FROM (
+                     COALESCE(%s, identity.person.person_name),
+                     COALESCE(%s, identity.person.start_year),
+                     COALESCE(%s, identity.person.ax_start_year)
+                 )""",
+        (person_id, insert_name, insert_start, insert_ax,
+         raw_name, raw_start, raw_ax,
+         raw_name, raw_start, raw_ax),
     )
 
     bucket = os.getenv("S3_BUCKET", "local")[:100]
@@ -85,8 +109,12 @@ def sync_work_career(conn, *, row_id, revision, result, review_status):
         branch for branch, value in (result.get("branches") or {}).items()
         if value and value.get("issues")
     ]
-    cat_row = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()
+    cat_row = conn.execute(
+        "SELECT revision, baseline_cutoff FROM dictionary.catalog WHERE catalog_id = 1"
+    ).fetchone()
     catalog_rev = cat_row["revision"] if cat_row else None
+    baseline_cutoff = cat_row["baseline_cutoff"] if cat_row else None
+    load_phase = "baseline" if (period_start and baseline_cutoff and period_start <= baseline_cutoff) else "incremental"
 
     # source."row"가 없는 레거시/단독 테스트 행이면 건너뜀
     exists = conn.execute(
@@ -101,26 +129,33 @@ def sync_work_career(conn, *, row_id, revision, result, review_status):
              (row_id, source_revision, pre_hire, period_start, period_end, duration_months,
               period_end_type, load_phase, review_status, pending_branches,
               evaluated_catalog_revision, updated_at)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, 'incremental', %s, %s, %s, now())
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
            ON CONFLICT (row_id, source_revision) DO UPDATE
            SET pre_hire = EXCLUDED.pre_hire,
                period_start = EXCLUDED.period_start,
                period_end = EXCLUDED.period_end,
                duration_months = EXCLUDED.duration_months,
                period_end_type = EXCLUDED.period_end_type,
+               load_phase = EXCLUDED.load_phase,
                review_status = EXCLUDED.review_status,
                pending_branches = EXCLUDED.pending_branches,
                revision = work.career.revision + 1,
                evaluated_catalog_revision = EXCLUDED.evaluated_catalog_revision,
                updated_at = now()""",
         (row_id, revision, pre_hire, period_start, period_end, duration,
-         period_end_type, review_status, pending_branches, catalog_rev),
+         period_end_type, load_phase, review_status, pending_branches, catalog_rev),
     )
 
 
 def sync_final_participations(conn, person_id, participations, approved_by_row, *, deleted_ids, upserted_payloads):
-    """확정 참여 목록을 final.*(approval, participation, segment, role, tech) 및 ops.outbox에 반영한다."""
-    # 기존 publish_revision 조회 (outbox UNIQUE (aggregate, aggregate_id, publish_revision, event_type) 보호)
+    """확정 참여 목록을 final.*(approval, participation, segment, role, tech) 및 ops.outbox에 반영한다.
+
+    NOTE: final.person_tech(보유 기술 / HAS_SKILL) 재계산 및 outbox 발행은 후속 단계에서 추가한다.
+    """
+    if not final_sync_enabled():
+        return
+
+    # 지우기 직전 final.participation 기준으로 기존 id·publish_revision 조회
     prev_revs = {
         row["participation_id"]: row["publish_revision"]
         for row in conn.execute(
@@ -140,6 +175,49 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
 
     def next_rev(pid):
         return max(prev_revs.get(pid, 0), max_outbox_revs.get(pid, 0)) + 1
+
+    cat_row = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()
+    catalog_rev = cat_row["revision"] if cat_row else None
+
+    # 세그먼트가 1건 이상 유효한 참여만 미리 구성 (세그먼트 없는 고아 참여 방지)
+    prepared = []
+    for item in participations:
+        pid = item["participation_id"]
+        pre_hire = bool(item.get("pre_hire"))
+        project_id = item.get("project_id")
+        client_id = item.get("client_id")
+        domain_id = item.get("domain_id")
+        if not client_id or not domain_id or (not pre_hire and not project_id):
+            continue
+        p_start = _parse_date(item.get("period_start"))
+        p_end = _parse_date(item.get("period_end"))
+        p_dur = item.get("duration_months")
+        if (p_start is None or p_end is None) and (p_dur is None or p_dur <= 0):
+            continue
+        p_end_type = item.get("period_end_type") or "recorded"
+        if p_end_type not in ("recorded", "planned"):
+            p_end_type = "recorded"
+
+        valid_segments = []
+        for seg in item.get("segments", []):
+            row_id = seg["row_id"]
+            src_rev = seg["source_revision"]
+            approved = approved_by_row.get(row_id)
+            if approved is None:
+                continue
+            sync_work_career(conn, row_id=row_id, revision=src_rev, result=approved, review_status="approved")
+            career = conn.execute(
+                "SELECT revision FROM work.career WHERE row_id = %s AND source_revision = %s",
+                (row_id, src_rev),
+            ).fetchone()
+            if career is None:
+                continue
+            valid_segments.append((seg, approved, career["revision"]))
+
+        if not valid_segments:
+            log.warning("세그먼트가 없는 참여 %s(%s)는 final.participation 동기화를 건너뜁니다.", pid, person_id)
+            continue
+        prepared.append((item, p_start, p_end, p_dur, p_end_type, valid_segments))
 
     # 기존 final 자식 → 부모 순서로 정리 (이 사람의 participation 전체 재구성)
     conn.execute(
@@ -167,8 +245,10 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
     )
     conn.execute("DELETE FROM final.participation WHERE person_id = %s", (person_id,))
 
-    # 삭제된 참여 outbox 기록
-    for pid in deleted_ids:
+    # 삭제된 참여는 지우기 직전 final.participation 기준(prev_revs - new_ids)으로 산출해 누락 없이 DELETE 발행
+    new_ids = {entry[0]["participation_id"] for entry in prepared}
+    final_deleted_ids = sorted((set(prev_revs.keys()) - new_ids) | (set(deleted_ids) - new_ids))
+    for pid in final_deleted_ids:
         rev = next_rev(pid)
         payload = encode({"participation_id": pid, "person_id": person_id})
         conn.execute(
@@ -178,25 +258,9 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
             (pid, person_id, rev, payload, _sha256(payload)),
         )
 
-    cat_row = conn.execute("SELECT revision FROM dictionary.catalog WHERE catalog_id = 1").fetchone()
-    catalog_rev = cat_row["revision"] if cat_row else None
-
-    for item in participations:
+    for item, p_start, p_end, p_dur, p_end_type, valid_segments in prepared:
         pid = item["participation_id"]
         pre_hire = bool(item.get("pre_hire"))
-        project_id = item.get("project_id")
-        client_id = item.get("client_id")
-        domain_id = item.get("domain_id")
-        if not client_id or not domain_id or (not pre_hire and not project_id):
-            continue
-        p_start = _parse_date(item.get("period_start"))
-        p_end = _parse_date(item.get("period_end"))
-        p_dur = item.get("duration_months")
-        if (p_start is None or p_end is None) and (p_dur is None or p_dur <= 0):
-            continue
-        p_end_type = item.get("period_end_type") or "recorded"
-        if p_end_type not in ("recorded", "planned"):
-            p_end_type = "recorded"
         rev = next_rev(pid) if pid in upserted_payloads else max(prev_revs.get(pid, 1), 1)
 
         conn.execute(
@@ -204,30 +268,21 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
                  (participation_id, person_id, pre_hire, project_id, program_id, client_id, domain_id,
                   period_start, period_end, duration_months, period_end_type, publish_revision, published_at)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())""",
-            (pid, person_id, pre_hire, project_id, item.get("program_id"), client_id, domain_id,
+            (pid, person_id, pre_hire, item.get("project_id"), item.get("program_id"),
+             item.get("client_id"), item.get("domain_id"),
              p_start, p_end, p_dur, p_end_type, rev),
         )
 
-        for seg_no, seg in enumerate(item.get("segments", []), start=1):
+        for seg_no, (seg, approved, career_rev) in enumerate(valid_segments, start=1):
             row_id = seg["row_id"]
             src_rev = seg["source_revision"]
-            approved = approved_by_row.get(row_id)
-            if approved is None:
-                continue
-            sync_work_career(conn, row_id=row_id, revision=src_rev, result=approved, review_status="approved")
-            career = conn.execute(
-                "SELECT revision FROM work.career WHERE row_id = %s AND source_revision = %s",
-                (row_id, src_rev),
-            ).fetchone()
-            if career is None:
-                continue
             snap_json = encode(approved)
             approval_id = conn.execute(
                 """INSERT INTO final.approval
                      (row_id, source_revision, career_revision, catalog_revision, approved_snapshot, snapshot_hash)
                    VALUES (%s, %s, %s, %s, %s::jsonb, %s)
                    RETURNING approval_id""",
-                (row_id, src_rev, career["revision"], catalog_rev, snap_json, _sha256(snap_json)),
+                (row_id, src_rev, career_rev, catalog_rev, snap_json, _sha256(snap_json)),
             ).fetchone()["approval_id"]
 
             s_start = _parse_date(seg.get("period_start"))

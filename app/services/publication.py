@@ -13,7 +13,13 @@ def _iso(value):
 
 
 def rebuild_participations(connection, person_id):
-    """원천이 살아 있는 행의 최신 승인본으로 참여 목록을 다시 계산하고 jev_api·final.*·ops.outbox에 반영한다."""
+    """원천이 살아 있는 행의 최신 승인본으로 참여 목록을 다시 계산하고 jev_api·final.*·ops.outbox에 반영한다.
+
+    NOTE: 정식 GraphDB 연동 대기열은 ERD의 ops.outbox이며, jev_api.outbox는 기존
+    /normalization/outbox* 호환용으로 유지한다(consumer 전환 후 제거 예정).
+    """
+    # API(검토 결정)와 워커·롤링업데이트 파드가 같은 사람을 동시에 재계산하지 못하도록 행 잠금
+    connection.execute("SELECT 1 FROM jev_api.profiles WHERE person_id = %s FOR UPDATE", (person_id,))
     candidates = connection.execute(
         """SELECT result.row_id, result.revision, result.result
            FROM jev_api.row_results AS result
