@@ -1,0 +1,14 @@
+# 주의: GitHub Actions(gha-p2-3)는 PVC 생성 권한이 없음.
+# 최초 1회(또는 클러스터 복구 시) 캠퍼스 kubectl로 직접 적용:
+#   kubectl -n p2-3 apply -f k8s/pvc-manual.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jev-sqlite-data
+  namespace: p2-3
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: gp3
+  resources:
+    requests:
+      storage: 1Gi

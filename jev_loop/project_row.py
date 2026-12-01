@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import PROMPT_VERSION, prompts
 from .client_project import load_client_project_masters, normalize_client_project
-from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, parse_duration, parse_period, \
+from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, load_dictionary_excluded, \
+    parse_duration, parse_period, \
     to_date
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD, normalize_field
 
@@ -29,6 +30,7 @@ REASONS = {
     "LIMIT": "최대 회차 도달 또는 응답 형식 오류",
     "NEW_CLIENT": "처음 보는 고객사 (입사 전 이력), 새 고객사로 등록 대기",
     "NO_CANDIDATE": "고객사와 SK(주)에 프로젝트 후보가 없음",
+    "PROJECT_PERIOD_CONFLICT": "참여 기간을 포함하는 마스터 계약이 없음",
     "PERIOD_FORMAT": "기간을 읽을 수 없음",
     "HIRE_DATE_UNKNOWN": "입사일이 없어 입사 전인지 알 수 없음",
     "CLIENT_BLANK": "고객사 칸이 비어 있고 프로젝트도 확정하지 못함 (고객사는 프로젝트로 채움)",
@@ -108,10 +110,12 @@ def load_resources(branches=BRANCHES, use_dictionary=True):
     for branch in branches:
         path = dictionary_path("client" if branch == CLIENT_PROJECT else branch)
         dictionary = load_dictionary(path) if use_dictionary and path.exists() else None
+        excluded = load_dictionary_excluded(path) if use_dictionary and path.exists() else set()
         if branch == CLIENT_PROJECT:
-            resources[branch] = {"masters": load_client_project_masters(), "dictionary": dictionary}
+            resources[branch] = {"masters": load_client_project_masters(), "dictionary": dictionary,
+                                 "excluded": excluded}
         else:
-            resources[branch] = {"catalog": load_catalog(branch), "dictionary": dictionary}
+            resources[branch] = {"catalog": load_catalog(branch), "dictionary": dictionary, "excluded": excluded}
     return resources
 
 
@@ -128,11 +132,11 @@ def normalize_field_card(field, row, profile, resources, ask_jev,
 
 
 def normalize_client_project_branch(row, profile, common, resources, ask_jev, threshold=DEFAULT_THRESHOLD,
-                                    use_achievement=True):
+                                    use_achievement=True, strict_project_period=False):
     """고객사 → 프로젝트 갈래 하나 → 정답과 같은 키의 결과 + 검토 항목과 맥락."""
     resource = resources[CLIENT_PROJECT]
     result = normalize_client_project(row, common, ask_jev, resource["masters"], resource["dictionary"],
-                                      threshold, use_achievement)
+                                      threshold, use_achievement, strict_project_period)
     issues = with_reason_text(result["issues"])
     return dict(result, issues=issues, is_review_needed=bool(issues),
                 context=card_context(("client", "project_name"), row, profile) if issues else {},
@@ -142,7 +146,8 @@ def normalize_client_project_branch(row, profile, common, resources, ask_jev, th
 
 
 def normalize_project_row(row, profile, resources, ask_jev, branches=BRANCHES, threshold=DEFAULT_THRESHOLD,
-                          maximum_rounds=DEFAULT_MAXIMUM_ROUNDS, use_achievement=True, as_of=None):
+                          maximum_rounds=DEFAULT_MAXIMUM_ROUNDS, use_achievement=True, as_of=None,
+                          strict_project_period=False):
     """이력 한 건 → {row_id, common, branches: {client_project, tech, role}}."""
     common = parse_common(row, profile, as_of)
     with ThreadPoolExecutor(max_workers=len(branches)) as pool:
@@ -150,7 +155,7 @@ def normalize_project_row(row, profile, resources, ask_jev, branches=BRANCHES, t
         for branch in branches:
             if branch == CLIENT_PROJECT:
                 futures[branch] = pool.submit(normalize_client_project_branch, row, profile, common, resources,
-                                              ask_jev, threshold, use_achievement)
+                                              ask_jev, threshold, use_achievement, strict_project_period)
             else:
                 futures[branch] = pool.submit(normalize_field_card, branch, row, profile, resources, ask_jev,
                                               threshold, maximum_rounds)

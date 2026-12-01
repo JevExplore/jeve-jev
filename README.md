@@ -15,6 +15,109 @@ V0001-009 "TA" 20040202 - 20040430  +  V0001-010 "PL" 20040501 - 20040531  →  
 - 자동 확정은 **사전 완전일치 또는 Jev 확률 0.85 이상**(팀 기준)뿐이다. 나머지는 후보, 확률, 이력 맥락을 붙여 데이터 관리자(User2)에게 넘긴다
 - 세 갈래가 모두 확정된 행만 **사람 단위 참여**로 묶어 그래프에 올린다. User2를 기다리는 행은 판정 테이블에만 남는다
 
+## FastAPI 백엔드
+
+FastAPI 백엔드(`app/`, `main` 브랜치)는 기존 `jev_loop`를 API와 백그라운드 워커로 연결한다. S3 프로필의 변경된 이력만 정규화하고, 확정된 참여와 GraphDB에 전달할 이벤트를 공용 RDS(PostgreSQL)에 기록한다(작업 큐·검토 카드는 `jev_api` 스키마, 정식 데이터·대기열은 `identity`/`source`/`work`/`final`/`ops` 스키마). 발표 구조와 운영 연동 순서는 [백엔드 통합 설계](DESIGN.md#fastapi-백엔드-통합-설계)에 있다.
+
+```mermaid
+flowchart LR
+    Raw["S3 원천 프로필"] --> Queue["SQS 변경 알림"]
+    Queue --> Reg["수신 워커"]
+    Local["개발용 PUT"] --> Reg
+    Reg --> Jobs["RDB 원천 버전과 작업"]
+    Jobs --> Normalize["정규화 워커"]
+    Normalize --> Engine["jev_loop 사전, Master, Jev"]
+    Engine --> Work["RDB 판정과 검토 카드"]
+    Admin["User2 검토 API"] --> Work
+    Work -->|세 갈래 확정| Final["확정 참여와 outbox"]
+    Final -.-> Graph["별도 GraphDB 적재"]
+```
+
+### 파일 구조
+
+| 위치 | 역할 |
+|---|---|
+| `app/main.py`, `app/routers/`, `app/schemas.py` | FastAPI 서버, 접수와 조회, User2 검토, 입력 JSON 검증 |
+| `app/s3_source.py`, `app/services/normalization.py` | S3 이벤트로 정확한 프로필 버전을 읽고 `row_id`별로 비교해 작업을 등록 |
+| `app/workers.py`, `jev_loop/` | 등록된 작업을 가져와 원천 한 행의 고객사와 프로젝트, 기술, 역할을 판정 |
+| `app/services/reviews.py` | User2의 승인과 수정 요청, 버전 충돌 검사, 결정 이력 |
+| `app/db.py`, `app/services/publication.py` | 원천과 판정을 RDB에 보존하고, 확정 참여의 변경과 전달 이벤트를 같은 트랜잭션에서 저장 |
+
+### 로컬에서 시작
+
+Python 3.10 이상을 사용한다. 팀 공용 `n_data`를 저장소와 같은 상위 폴더에 두거나 `JEVE_DATA_DIR`에 경로를 직접 지정한다.
+
+```bash
+git clone https://github.com/JevExplore/jeve-jev.git
+cd jeve-jev
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-api.txt
+export JEVE_DATA_DIR="$(cd ../n_data && pwd)"
+export JEVE_AS_OF=20261201
+export JEVE_API_MODE=demo
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+다른 터미널에서도 같은 가상환경과 환경변수를 설정하고 `python -m app.workers`를 실행한다. 데모 모드에서는 Jev 질문에 판단 불가를 반환하므로 사전, RDB, 검토 흐름을 확인할 수 있다. 실제 Jev로 판정할 때는 양쪽을 `JEVE_API_MODE=live`로 실행하고 워커에 Jev 키를 설정한다. 워커의 기본 프롬프트는 브랜치 2와 같은 `v2.2-en / cp4`다. 이전 한국어 판을 비교할 때는 워커에 `--lang ko`를 준다. DB 연결은 `JEVE_DATABASE_URL`, `DATABASE_URL`, 또는 `SPRING_DATASOURCE_URL`(`jdbc:` 자동 제거) + `PGUSER`/`PGPASSWORD`/`PGSSLMODE`로 지정하며, 로컬 개발 기본값은 `postgresql://jeve:jeve@127.0.0.1:5432/jeve`다(`live` 모드에서는 DB 환경변수가 없으면 즉시 실패한다).
+
+```bash
+curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
+  -H 'Content-Type: application/json' \
+  --data-binary "@$JEVE_DATA_DIR/n_raw/V0001.json"
+```
+
+### API와 워커가 하는 일
+
+| 요청 | 설명 |
+|---|---|
+| `GET /docs` | API와 요청 형식을 확인하고 로컬에서 테스트 |
+| `PUT /normalization/profiles/{person_id}` | 전체 프로필 접수. `202`와 작업 ID, `profile_revision`을 즉시 반환. 기존 행은 ID를 유지하고 새 행은 미사용 ID를 붙임. 빠진 행은 삭제로 처리하므로 항상 전체 배열을 보냄. `If-Match`에 마지막으로 받은 `profile_revision`(처음이면 `0`)을 넣으면 그사이 다른 저장이 있을 때 `412` (늦게 다시 온 예전 요청이 새 이력을 지우지 않게) |
+| `GET /normalization/jobs/{job_id}` | 처리 상태 확인. `POST /normalization/jobs/{job_id}/retry`는 실패한 최신 행만 다시 큐에 등록 |
+| `GET /normalization/rows/{row_id}` | 최신 원천 버전의 판정과 승인 상태 확인. 작업이 `completed`여도 User2 검토 상태일 수 있음 |
+| `GET /reviews`, `POST /reviews` | 열린 카드 조회. 이미 자동 확정된 입력도 `row_id`, `source_revision`, `branch`를 보내면 정정용 카드 생성. 목록은 `cursor`로 이어 읽음: 다음 페이지가 있으면 응답 헤더 `X-Next-Cursor`, 그 값을 다음 요청 `cursor`로 (첫 요청 때 카드까지만 보는 스냅샷이라 페이지 사이에 처리돼도 안 빠짐) |
+| `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409`. **승인 + 사전 추가**는 `register_alias: true`(걸린 표기가 여럿이면 `aliases: [{text, item_id}]`) |
+| `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`). `include_base=true`면 시작 사전 0.4.0 표기도 출처 `baseline`으로 같이 |
+| `GET /dashboard/summary` | 관리자 홈 요약: 행 수(전체, 처리 중, 자동 확정, 검토 완료, 검토 대기), 갈래별 대기, 확신도 구간(high 0.7 이상, medium 0.5~0.7, low), 가장 오래 기다린 일수, 최근 7일 승인 수(KST), 반복해서 걸린 표기 상위 `top`개 |
+| `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`). 다음 페이지는 응답 `next_before`를 `before`로 |
+| `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
+| `GET /normalization/outbox/batches?after=0` | GraphDB 전달 배치 조회. 한 번의 재계산에서 나온 참여 삭제와 추가를 함께 반환 |
+| `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
+
+### 2022년 경계로 증분 적재를 검증할 때
+
+팀의 [사전 누적 실험](#사전-누적-초기-구축과-운영-중-등록)은 **시작 연도**로 데이터를 나눈다. 2022년까지 시작한 이력과 개월 수만 적힌 이력은 초기 3,076행에 포함한다. 2023년 이후 시작한 1,224행은 종료일, 시작일, `row_id` 순으로 한 건씩 추가한다.
+
+FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이력만 모아 접수하고, 다음 단계에서 각 사람의 **이미 접수된 이력을 포함한** 프로필에 새 행 한 건을 추가해 재접수한다. 새 행만 담으면 생략된 기존 행은 삭제로 처리된다. 저장된 영어 Jev 판정을 재생해 순서와 저장 동작을 검증했다. 4,300행이 모두 처리됐고 각 증분 접수는 작업 하나만 추가했다. 검토 대기 수는 초기 704행에서 누적 875행으로 늘었다.
+
+- 실험 CLI는 `python -m jev_loop.growth --cutoff 2022 --as-of 20261201 --lang en`이다. 이 명령은 실제 Jev를 호출하고, `after/gold/`는 실험의 User2 응답 모사와 채점에서만 쓴다.
+- FastAPI는 열린 카드에서 원문과 후보를 보고 마스터 코드를 선택하거나 작성자에게 수정을 요청한다. 승인하면 해당 이력의 판정과 참여만 갱신한다. 별칭 학습 실험에서 쓰는 정답과 등록 로그는 FastAPI의 입력으로 사용하지 않는다.
+- **사전은 채택 파이프라인대로 쌓인다.** 워커는 시작 사전 `n_data/dictionary`(0.4.0, 팀 사전 + 초기 구축)를 읽고, 행마다 DB `dictionary_rules`의 운영 중 등록을 얹어 판정한다
+  - Jev가 조각(개수 "하나")이나 고객사 표기를 **0.95 이상**으로 고르면 워커가 바로 등록한다 (`origin = jev`)
+  - User2가 카드에서 **승인 + 사전 추가**를 누른 표기만 등록한다 (`origin = user2`). 그냥 승인은 그 행만 확정한다. 같은 답 두 번 자동 등록은 하지 않는다
+  - 표기 하나는 코드 하나. Jev 등록이 다른 코드와 부딪히면 그 표기를 막고(`blocked`), User2 등록이 부딪히거나 막힌 표기면 `409`로 알려 주고 아무것도 바꾸지 않는다
+  - 시작 사전에 있는 표기, 팀이 정할 수 없는 표기(`팀장`, `Architect`, `사업관리`, `품질관리`, `이슈관리`), 프로젝트명은 등록하지 않는다
+  - 새로 등록된 표기는 다음에 처리하는 행부터 쓰인다. 이미 열린 카드를 다시 판정하지는 않는다
+- 워커는 참여 기간을 품는 계약이 없으면 그 고객사 전체 계약으로 넓혀 묻는다(채택 파이프라인과 같음). `--strict-period`를 주면 넓히지 않고 `PROJECT_PERIOD_CONFLICT` 카드로 보낸다
+
+### S3에 연결할 때
+
+버전 관리를 켠 S3 버킷의 원천 접두사에 `s3:ObjectCreated:*` 알림을 설정하고 표준 SQS를 연결한다. `JEVE_RAW_BUCKET`, `JEVE_RAW_PREFIX`, `JEVE_SQS_URL`을 지정한 뒤 `JEVE_API_MODE=live python -m app.workers --sqs`로 수신 워커를 실행한다. 같은 DB를 보는 별도 정규화 워커가 작업을 이어받는다. S3 원천 파일의 실제 편집과 최초 일괄 업로드는 원천 시스템 쪽에서 수행한다. 버전 알림을 중복 수신해도 한 번만 등록하고 뒤늦게 도착한 이전 버전은 건너뛴다. DB 저장 뒤 SQS 메시지를 확인 처리한다. 전체 S3 객체 삭제 이벤트는 이 브랜치의 접수 범위 밖이며, 프로필에서 이력 한 건을 빼고 저장하면 해당 이력의 삭제를 처리한다.
+
+**내부 호출 토큰.** 환경변수 `INTERNAL_API_TOKEN`(Spring과 같은 값)이 있으면 `/health` 말고는 `X-Internal-Token`이 같아야 받고, 다르면 `401`이다. 검토 결정의 `actor`는 이 토큰을 가진 Spring이 로그인한 계정으로 넣은 값이다. 값이 없으면(로컬 개발) 확인하지 않고 경고만 남긴다.
+
+**공용 RDS 전환 및 초기 적재 절차.** 정식 GraphDB 전달 대기열은 ERD의 `ops.outbox`이며, `jev_api.outbox`(`/normalization/outbox*`)는 기존 호환용으로 유지한다(Neo4j consumer 전환 후 제거 예정). `final.person_tech`(`HAS_SKILL`) 재계산은 후속 단계에서 추가한다. 기존 dev RDS에 확정 데이터가 이미 있는 상태에서 처음 배포할 때는 다음과 같이 진행한다.
+
+1. 배포 전 dev RDS 백업 (`pg_dump` `-n identity -n source -n work -n final -n ops -n dictionary`).
+2. `JEVE_SYNC_FINAL_RDS=false` 상태로 배포해 기존 `final.*` 데이터를 보호한다.
+3. 저장된 판정 재생 방식(Jev 재호출 없음, 기존 확정 결과와 동일 유지)으로 200명 프로필을 채워 `jev_api.row_results`를 구성한다. (참고: `live` 재판정으로 채울 경우 `work.career`는 새 판정으로 갱신되며 `revision`이 +1 된다.)
+4. 건수 대조(`final.participation` 3,782건, `final.participation_segment` 4,300건, `work.career` 4,300건) 확인 후 `JEVE_SYNC_FINAL_RDS=true`로 전환한다.
+
+```bash
+python -m pip install 'httpx>=0.27,<1'
+python -m unittest discover -s tests
+```
+
 ## 데이터
 
 | 데이터 | 규모 | 쓰임 |
@@ -22,7 +125,7 @@ V0001-009 "TA" 20040202 - 20040430  +  V0001-010 "PL" 20040501 - 20040531  →  
 | **n_data** (지금 기준) | 200명, 원천 4,300행, 참여 3,782건, 계약 1,064건 | 고객사 빈칸 150행, 기간이 개월 수뿐인 행 258행, 기준일(2026-12-01) 뒤 예정 종료 180건, 같은 계약을 이어서 여러 줄로 적은 참여 487건(518행 추가), 계약 주체 `SK(주)` 기입 약 10%. 표기는 사람마다 한 가지(습관)로 고정 |
 | skeleton (이전) | 200명, 원천 3,700행 (한 행 = 한 참여) | 빈칸, 개월 수, 분할 없음. 결과 기록은 [`Feat/1-jevLoopPipeline`](https://github.com/JevExplore/jeve-jev/tree/Feat/1-jevLoopPipeline) README |
 
-n_data 폴더: `n_raw/`(원천, `row_id`는 과거순 001부터), `n_master/`, `dictionary/`(팀 사전 0.3.1), `gold/`(채점 전용), `n_nor/`(User2 확인까지 끝난 기대 출력). 파이프라인은 정답(`gold/`, `n_nor/`, `normalized/`)을 읽지 않는다.
+n_data 폴더: `n_raw/`(원천, `row_id`는 과거순 001부터), `n_master/`, `dictionary/`(팀 사전 0.3.1), `after/gold/`(채점과 실험용), `n_nor/`(User2 확인까지 끝난 기대 출력). 정규화 실행과 FastAPI는 정답을 입력으로 읽지 않는다.
 
 ## 전체 흐름
 
@@ -374,7 +477,7 @@ skeleton 3,700행(한 행 = 한 참여, 빈칸과 개월 수 없음) 결과는 [
 
 - 실제 User2 화면(승인, 승인 + 사전 추가)과 그 결정을 결과와 사전에 반영해 다시 묶는 흐름: FastAPI로 따로 만든다 (사전 등록 규칙은 `growth.py`의 `Dictionaries`)
 - 붙여 쓴 기술 칸을 사전 이름일 때만 자르기 **[제안]** (지난 결과로 추정하면 루프 칸 333개 중 318개가 사전만으로 끝남)
-- 역할 칸 `;` 뒤 상세: 파이프라인 한계로 둔다 (상세 조각은 카드로 간다)
+- 역할 칸 `;` 뒤 상세는 별도 검토 대상으로 둔다
 - 프로젝트명, 기술 빈칸과 오타가 든 데이터
 - 한 갈래에서 예외가 나면 그 행 전체가 `error`로 남는다 (다른 행과 사람은 계속)
 

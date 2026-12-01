@@ -5,8 +5,8 @@
    - 목록에 없는 고객사 + 입사 전 이력 → 새 고객사로 등록 대기 (프로젝트 없이 그래프에 연결)
    - 고객사 칸이 비면 고객사를 건너뛰고 모든 고객사의 프로젝트에서 찾는다. 고객사는 프로젝트의 것 (CLIENT_BLANK)
 2. 프로젝트 (입사 후): Jev Choice
-   - 날짜가 있으면 참여 기간을 품는 프로젝트, 개월 수뿐이면 계약 길이가 그 이상인 프로젝트만 보기로.
-     맞는 것이 없으면 그 고객사 프로젝트 전체
+   - 날짜가 있으면 참여 기간을 품는 프로젝트, 개월 수뿐이면 계약 길이가 그 이상인 프로젝트가 보기다.
+     기간을 강제하는 모드에서는 해당 보기가 없으면 이 고객사 판정을 건너뛴다. 기존 모드는 그 고객사의 전체 계약을 본다
    - 목록에 없음이면 SK(주) 프로젝트로 한 번 더. 나오면 고객사를 SK(주)로 바꾸고 프로젝트 확정
    - 그래도 없거나 확신이 낮으면 User2. 개월 수 행은 이때 입사 전 여부도 모른다 (DURATION_ONLY)
 3. 도메인과 프로그램은 정규화 대상이 아니다. 프로젝트가 정해지면 프로젝트의 것, 없으면 고객사의 도메인
@@ -16,7 +16,7 @@ period_start, period_end, duration_months, period_end_type)에 new_client, issue
 """
 from difflib import SequenceMatcher
 
-from .data import is_blank, lookup_key, master_path, months_between, read_json
+from .data import is_blank, lookup_key, master_path, months_between, read_json, to_date
 from .field_pipeline import DEFAULT_THRESHOLD, make_issue, master_criteria, read_choice
 from .prompts import NOT_LISTED, UNSURE, client_project_text
 
@@ -103,16 +103,22 @@ def resolve_client(raw_client, row, ask_jev, masters, client_dictionary, thresho
     return output
 
 
-def project_options(projects, window, months, text):
-    """날짜가 있으면 참여 기간(window)을 품는 프로젝트, 개월 수(months)뿐이면 계약 길이가 그 이상인 프로젝트.
-
-    맞는 것이 없으면 전체. 보기 한도를 넘으면 이름이 비슷한 순으로 자른다.
-    """
+def project_covers_period(project, window, duration):
+    """마스터 계약이 참여 날짜 전체를 품거나 참여 개월 수 이상인지 판단한다."""
+    start, end = project.get("start_date"), project.get("end_date")
+    if not to_date(start) or not to_date(end) or start > end:
+        return False
     if window:
-        fit, scope = [p for p in projects if p["start_date"] <= window[0] and p["end_date"] >= window[1]], "period"
-    else:
-        fit, scope = [p for p in projects if months_between(p["start_date"], p["end_date"]) >= months], "length"
-    options, scope = (fit, scope) if fit else (list(projects), "client")
+        return start <= window[0] <= window[1] <= end
+    return duration is not None and months_between(start, end) >= duration
+
+
+def project_options(projects, window, months, text, strict_project_period=False):
+    """참여 기간과 맞는 보기를 고르고, 보기 한도를 넘으면 이름이 비슷한 순으로 자른다."""
+    scope = "period" if window else "length"
+    options = [project for project in projects if project_covers_period(project, window, months)]
+    if not options and not strict_project_period:
+        options, scope = list(projects), "client"
     if len(options) > MAXIMUM_PROJECT_OPTIONS:
         options = sorted(options, key=lambda project: -SequenceMatcher(None, project["name"], text).ratio())
         options = options[:MAXIMUM_PROJECT_OPTIONS]
@@ -139,7 +145,7 @@ def ask_project(row, options, ask_jev, use_achievement, masters, tier_client, by
 
 
 def resolve_project(row, window, months, client_id, ask_jev, masters, threshold=DEFAULT_THRESHOLD,
-                    use_achievement=True):
+                    use_achievement=True, strict_project_period=False):
     """확정 고객사(빈칸이면 모든 고객사)의 프로젝트 → 못 찾으면 SK(주)의 프로젝트. {value, issues, calls, steps}."""
     output = {"value": None, "issues": [], "calls": 0, "steps": []}
     target = row.get("project_name")
@@ -147,11 +153,14 @@ def resolve_project(row, window, months, client_id, ask_jev, masters, threshold=
     holding = masters["holding_client_id"]
     tiers = [client_id] + ([holding] if holding and client_id not in (holding, ALL_CLIENTS) else [])
     last_not_listed = None
+    period_conflict = False
     for tier_client in tiers:
-        options, scope = project_options(masters["projects_by_client"].get(tier_client, []), window, months, text)
+        projects = masters["projects_by_client"].get(tier_client, [])
+        options, scope = project_options(projects, window, months, text, strict_project_period)
         step = {"field": "project", "client_id": tier_client, "scope": scope, "candidates": len(options)}
         output["steps"].append(step)
         if not options:
+            period_conflict = period_conflict or bool(projects)
             continue
         catalog, answer, (choice, probability) = ask_project(row, options, ask_jev, use_achievement, masters,
                                                              tier_client, window is None)
@@ -177,12 +186,13 @@ def resolve_project(row, window, months, client_id, ask_jev, masters, threshold=
         answer, catalog = last_not_listed
         output["issues"].append(field_issue("project", "NOT_LISTED", target, answer, catalog))
     else:
-        output["issues"].append(field_issue("project", "NO_CANDIDATE", target))
+        reason = "PROJECT_PERIOD_CONFLICT" if period_conflict else "NO_CANDIDATE"
+        output["issues"].append(field_issue("project", reason, target))
     return output
 
 
 def normalize_client_project(row, common, ask_jev, masters, client_dictionary=None,
-                             threshold=DEFAULT_THRESHOLD, use_achievement=True):
+                             threshold=DEFAULT_THRESHOLD, use_achievement=True, strict_project_period=False):
     """common은 project_row.parse_common의 결과(기간 세 꼴, 입사 전 여부)."""
     result = {"row_id": row["row_id"], "pre_hire": common["is_before_joining"], "project_id": None,
               "program_id": None, "domain_id": None, "client_id": None, "new_client": None,
@@ -222,7 +232,8 @@ def normalize_client_project(row, common, ask_jev, masters, client_dictionary=No
         return result
 
     window = (common["period_start"], common["period_end"]) if months is None else None
-    project = resolve_project(row, window, months, client_id, ask_jev, masters, threshold, use_achievement)
+    project = resolve_project(row, window, months, client_id, ask_jev, masters, threshold, use_achievement,
+                              strict_project_period)
     result["calls"] += project["calls"]
     result["steps"] += project["steps"]
     if not project["value"]:

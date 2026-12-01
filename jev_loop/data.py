@@ -137,6 +137,20 @@ def load_dictionary(path):
             if len(codes) == 1 and key not in context_required}
 
 
+def load_dictionary_excluded(path):
+    """사전에 있지만 확정에 쓰지 않는 표기: 문맥이 있어야 정하는 것(context_required)과 두 코드 이상에 걸린 것.
+
+    운영 중 사전 등록이 이 표기를 처음 보는 표기로 여겨 다시 넣지 않게 따로 돌려준다.
+    """
+    data = read_json(path)
+    codes_by_key, excluded = {}, set()
+    for entry in data["entries"]:
+        excluded.update(lookup_key(alias) for alias in entry.get("context_required", []))
+        for alias in entry["aliases"]:
+            codes_by_key.setdefault(lookup_key(alias), set()).add(entry["id"])
+    return excluded | {key for key, codes in codes_by_key.items() if len(codes) > 1}
+
+
 def is_blank(raw):
     return not isinstance(raw, str) or raw.strip() in BLANK_VALUES
 

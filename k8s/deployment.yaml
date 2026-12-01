@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jeve-jev
+  namespace: p2-3
+  labels:
+    app: jeve-jev
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: jeve-jev
+  template:
+    metadata:
+      labels:
+        app: jeve-jev
+    spec:
+      serviceAccountName: s3-access
+      containers:
+        - name: jeve-jev
+          image: __IMAGE__
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - { name: TZ,                  value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,       value: "live" }
+            - { name: PGSSLMODE,           value: "require" }
+            # 초기 200명 재접수로 jev_api.row_results 채운 뒤 건수 대조 후 "true"로 전환
+            - { name: JEVE_SYNC_FINAL_RDS, value: "false" }
+          envFrom:
+            - configMapRef: { name: s3-config }
+            - secretRef: { name: app-secrets }
+            - secretRef: { name: rds-credentials }
+          resources:
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+          startupProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 20
+            timeoutSeconds: 3
+        - name: jeve-jev-worker
+          image: __IMAGE__
+          # SQS 미사용(SKALA 제약): RDS(PostgreSQL) 큐를 1초마다 폴링해 정규화 작업 처리
+          command: ["python", "-m", "app.workers"]
+          env:
+            - { name: TZ,                  value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,       value: "live" }
+            - { name: PGSSLMODE,           value: "require" }
+            - { name: JEVE_SYNC_FINAL_RDS, value: "false" }
+          envFrom:
+            - configMapRef: { name: s3-config }
+            - secretRef: { name: app-secrets }
+            - secretRef: { name: rds-credentials }
+          resources:
+            requests: { cpu: 150m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
