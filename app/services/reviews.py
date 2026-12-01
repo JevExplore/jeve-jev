@@ -72,12 +72,13 @@ def parse_cursor(cursor):
 
 
 def list_reviews(db, person_id, status, limit, offset, cursor=None):
-    """카드 목록, 다음 커서, 조건(status·person_id) 기준 전체 건수를 반환한다 (#37, #49)."""
+    """카드 목록, 다음 커서, 조건(status·person_id) 기준 현재 전체 건수를 반환한다 (#37, #49)."""
     with db.transaction(write=False) as connection:
         total_count = connection.execute(
             """SELECT COUNT(*) AS cnt
                FROM jev_api.review_tasks AS tasks
                JOIN jev_api.source_rows AS source USING (row_id, revision)
+               JOIN jev_api.row_results AS results USING (row_id, revision)
                WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)""",
             (status, person_id, person_id),
         ).fetchone()["cnt"]
