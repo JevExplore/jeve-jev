@@ -32,8 +32,8 @@ spec:
             - { name: TZ,                  value: "Asia/Seoul" }
             - { name: JEVE_API_MODE,       value: "live" }
             - { name: PGSSLMODE,           value: "require" }
-            # 초기 200명 재접수로 jev_api.row_results 채운 뒤 건수 대조 후 "true"로 전환
-            - { name: JEVE_SYNC_FINAL_RDS, value: "false" }
+            # 12/02 초기 200명(4,300행) jev_api 적재 및 final.* 100% 대조 완료 후 "true"로 전환 (#55)
+            - { name: JEVE_SYNC_FINAL_RDS, value: "true" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
@@ -61,7 +61,7 @@ spec:
             - { name: TZ,                  value: "Asia/Seoul" }
             - { name: JEVE_API_MODE,       value: "live" }
             - { name: PGSSLMODE,           value: "require" }
-            - { name: JEVE_SYNC_FINAL_RDS, value: "false" }
+            - { name: JEVE_SYNC_FINAL_RDS, value: "true" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
