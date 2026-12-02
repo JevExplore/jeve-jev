@@ -129,6 +129,7 @@ def _reset_test_state(conn):
     conn.execute("DELETE FROM final.segment_tech WHERE row_id LIKE 'V999%%'")
     conn.execute("DELETE FROM final.participation_segment WHERE row_id LIKE 'V999%%'")
     conn.execute("DELETE FROM final.participation WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM final.person_tech WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute("DELETE FROM final.approval WHERE row_id LIKE 'V999%%'")
     conn.execute("DELETE FROM work.career WHERE row_id LIKE 'V999%%'")
     conn.execute('DELETE FROM source."row" WHERE person_id = ANY(%s)', (list(TEST_PERSONS),))
@@ -700,8 +701,14 @@ class FastApiFlow(unittest.TestCase):
             self.assertEqual(roles, ["R0003"])
             self.assertEqual(techs, ["S0041"])
 
-            outbox = conn.execute("SELECT event_type, aggregate_id FROM ops.outbox WHERE person_id = %s", (PERSON_ID,)).fetchall()
-            self.assertEqual([(o["event_type"], o["aggregate_id"]) for o in outbox], [("UPSERT", FIRST_ROW["row_id"])])
+            outbox = conn.execute(
+                "SELECT aggregate, event_type, aggregate_id FROM ops.outbox WHERE person_id = %s ORDER BY created_at, aggregate",
+                (PERSON_ID,),
+            ).fetchall()
+            self.assertEqual(
+                {(o["aggregate"], o["event_type"], o["aggregate_id"]) for o in outbox},
+                {("participation", "UPSERT", FIRST_ROW["row_id"]), ("person_tech", "UPSERT", f"{PERSON_ID}:S0041")},
+            )
 
             rv = conn.execute(
                 "SELECT alias_text, role_id, origin FROM dictionary.rule_version WHERE entity_type = 'role' AND origin = 'user2'"
@@ -817,4 +824,130 @@ class FastApiFlow(unittest.TestCase):
             ).fetchone()["cnt"]
         self.assertEqual(count, 1)
 
+    def test_person_tech_sync_and_outbox_events(self):
+        """참여 확정·변경·삭제 및 held_tech 변경 시 final.person_tech와 ops.outbox가 동기화된다 (#57)."""
+        p1_row = dict(FIRST_ROW, row_id="V9999-001", tech="Java")
+        p2_row = dict(FIRST_ROW, row_id="V9999-002", project_name="SKT 망 고도화", period="20240301 - 20240630", tech="Java")
+        p3_row = dict(FIRST_ROW, row_id="V9999-003", client="SK하이닉스", project_name="하이닉스 MES 구축",
+                      period="20240101 - 20240630", tech="Java")
 
+        def ask_by_project(state, questions):
+            if "client" in questions:
+                opt = "C2 SK하이닉스"
+                return {"client": {"choice": opt, "probabilities": {opt: 0.9}}}
+            if "project" in questions:
+                name = state.get("프로젝트명", "")
+                if "망 고도화" in name:
+                    opt = "P2 SKT 망 고도화"
+                elif "MES" in name:
+                    opt = "P3 하이닉스 MES 구축"
+                else:
+                    opt = "P1 SKT 상담 AI 도입"
+                return {"project": {"choice": opt, "probabilities": {opt: 0.9}}}
+            return quiet_dry_run(state, questions)
+
+        rds_resources = load_resources_from_rds(self.db)
+        # 3개 서로 다른 프로젝트에서 Java 사용(project_count=3 -> '중') + held_tech에 Oracle 선언(declared=True, '하')
+        body = dict(profile(p1_row, p2_row, p3_row), held_tech=[{"tech": "Oracle"}])
+        self.assertEqual(self.client.put(PROFILE_PATH, json=body).status_code, 202)
+        for _ in range(3):
+            self.assertTrue(process_next(self.db, rds_resources, ask_by_project, "20261201"))
+
+        with self.db.transaction(write=False) as conn:
+            pt = {
+                r["tech_id"]: dict(r)
+                for r in conn.execute(
+                    "SELECT tech_id, proficiency, project_count, declared, publish_revision "
+                    "FROM final.person_tech WHERE person_id = %s",
+                    (PERSON_ID,),
+                ).fetchall()
+            }
+            outbox_after_3 = conn.execute(
+                "SELECT aggregate_id, event_type, publish_revision, payload "
+                "FROM ops.outbox WHERE aggregate = 'person_tech' AND person_id = %s ORDER BY created_at, publish_revision",
+                (PERSON_ID,),
+            ).fetchall()
+
+        self.assertEqual(set(pt.keys()), {"S0041", "S0070"})
+        self.assertEqual(pt["S0041"]["proficiency"], "중")
+        self.assertEqual(pt["S0041"]["project_count"], 3)
+        self.assertFalse(pt["S0041"]["declared"])
+        self.assertEqual(pt["S0070"]["proficiency"], "하")
+        self.assertEqual(pt["S0070"]["project_count"], 0)
+        self.assertTrue(pt["S0070"]["declared"])
+        self.assertEqual(pt["S0070"]["publish_revision"], 1)
+        self.assertTrue(any(e["aggregate_id"] == f"{PERSON_ID}:S0041" and e["event_type"] == "UPSERT" for e in outbox_after_3))
+        self.assertTrue(any(e["aggregate_id"] == f"{PERSON_ID}:S0070" and e["event_type"] == "UPSERT" for e in outbox_after_3))
+
+        # 변경 없이 rebuild_participations 재실행 시 중복 outbox 이벤트 없음
+        from app.services.publication import rebuild_participations
+        with self.db.transaction() as conn:
+            rebuild_participations(conn, PERSON_ID)
+        with self.db.transaction(write=False) as conn:
+            outbox_noop = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM ops.outbox WHERE aggregate = 'person_tech' AND person_id = %s",
+                (PERSON_ID,),
+            ).fetchone()["cnt"]
+        self.assertEqual(outbox_noop, len(outbox_after_3))
+
+        # 모든 프로젝트 행 제거 시 Java는 DELETE 이벤트와 함께 제거되고 declared Oracle은 유지됨
+        body_empty_projects = dict(profile(), held_tech=[{"tech": "Oracle"}])
+        self.assertEqual(self.client.put(PROFILE_PATH, json=body_empty_projects).status_code, 202)
+        with self.db.transaction(write=False) as conn:
+            pt_after_del = {
+                r["tech_id"]: dict(r)
+                for r in conn.execute(
+                    "SELECT tech_id, proficiency, project_count, declared, publish_revision "
+                    "FROM final.person_tech WHERE person_id = %s",
+                    (PERSON_ID,),
+                ).fetchall()
+            }
+            del_events = conn.execute(
+                "SELECT aggregate_id, event_type FROM ops.outbox "
+                "WHERE aggregate = 'person_tech' AND person_id = %s AND event_type = 'DELETE'",
+                (PERSON_ID,),
+            ).fetchall()
+        self.assertEqual(set(pt_after_del.keys()), {"S0070"})
+        self.assertEqual([(e["aggregate_id"], e["event_type"]) for e in del_events], [(f"{PERSON_ID}:S0041", "DELETE")])
+
+        # held_tech만 빈 배열로 바꿔 재제출하면 declared Oracle도 즉시 삭제되고 DELETE 발행
+        body_clear_held = dict(profile(), held_tech=[])
+        self.assertEqual(self.client.put(PROFILE_PATH, json=body_clear_held).status_code, 202)
+        with self.db.transaction(write=False) as conn:
+            pt_final = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM final.person_tech WHERE person_id = %s", (PERSON_ID,)
+            ).fetchone()["cnt"]
+            oracle_del = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM ops.outbox "
+                "WHERE aggregate = 'person_tech' AND aggregate_id = %s AND event_type = 'DELETE'",
+                (f"{PERSON_ID}:S0070",),
+            ).fetchone()["cnt"]
+        self.assertEqual(pt_final, 0)
+        self.assertEqual(oracle_del, 1)
+
+    def test_final_approval_reused_when_snapshot_unchanged(self):
+        """같은 사람의 다른 행 때문에 재계산돼도 스냅샷이 같은 행은 final.approval을 재사용한다 (#57)."""
+        self.submit(FIRST_ROW)
+        self.process()
+        with self.db.transaction(write=False) as conn:
+            first_approvals = conn.execute(
+                "SELECT approval_id FROM final.approval WHERE row_id = %s", (FIRST_ROW["row_id"],)
+            ).fetchall()
+            first_career_rev = conn.execute(
+                "SELECT revision FROM work.career WHERE row_id = %s", (FIRST_ROW["row_id"],)
+            ).fetchone()["revision"]
+        self.assertEqual(len(first_approvals), 1)
+
+        # 두 번째 행 추가로 person 전체 rebuild_participations 발생
+        self.submit(FIRST_ROW, SECOND_ROW)
+        self.process()
+        with self.db.transaction(write=False) as conn:
+            after_approvals = conn.execute(
+                "SELECT approval_id FROM final.approval WHERE row_id = %s", (FIRST_ROW["row_id"],)
+            ).fetchall()
+            after_career_rev = conn.execute(
+                "SELECT revision FROM work.career WHERE row_id = %s", (FIRST_ROW["row_id"],)
+            ).fetchone()["revision"]
+        self.assertEqual(len(after_approvals), 1)
+        self.assertEqual(after_approvals[0]["approval_id"], first_approvals[0]["approval_id"])
+        self.assertEqual(after_career_rev, first_career_rev)

@@ -4,13 +4,19 @@ import hashlib
 import logging
 import os
 
-from app.db import encode
+from app.db import decode, encode
+from jev_loop.data import lookup_key
 
 log = logging.getLogger(__name__)
+PROFICIENCY_LEVELS = ((7, "상"), (3, "중"), (0, "하"))
 
 
 def _sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _proficiency(project_count):
+    return next(level for floor, level in PROFICIENCY_LEVELS if project_count >= floor)
 
 
 def _parse_date(value):
@@ -141,17 +147,198 @@ def sync_work_career(conn, *, row_id, revision, result, review_status):
                pending_branches = EXCLUDED.pending_branches,
                revision = work.career.revision + 1,
                evaluated_catalog_revision = EXCLUDED.evaluated_catalog_revision,
-               updated_at = now()""",
+               updated_at = now()
+           WHERE (work.career.pre_hire, work.career.period_start, work.career.period_end,
+                  work.career.duration_months, work.career.period_end_type, work.career.load_phase,
+                  work.career.review_status, work.career.pending_branches,
+                  work.career.evaluated_catalog_revision)
+                 IS DISTINCT FROM (
+                  EXCLUDED.pre_hire, EXCLUDED.period_start, EXCLUDED.period_end,
+                  EXCLUDED.duration_months, EXCLUDED.period_end_type, EXCLUDED.load_phase,
+                  EXCLUDED.review_status, EXCLUDED.pending_branches,
+                  EXCLUDED.evaluated_catalog_revision
+                 )""",
         (row_id, revision, pre_hire, period_start, period_end, duration,
          period_end_type, load_phase, review_status, pending_branches, catalog_rev),
     )
 
 
-def sync_final_participations(conn, person_id, participations, approved_by_row, *, deleted_ids, upserted_payloads):
-    """확정 참여 목록을 final.*(approval, participation, segment, role, tech) 및 ops.outbox에 반영한다.
+def _resolve_declared_techs(conn, person_id, existing_declared):
+    """jev_api.profiles.context의 held_tech를 RDS master.tech·활성 기술 사전으로 해석한다.
 
-    NOTE: final.person_tech(보유 기술 / HAS_SKILL) 재계산 및 outbox 발행은 후속 단계에서 추가한다.
+    프로필에 held_tech 키 자체가 없는 부분 요청이면 기존 declared=true 값을 유지한다.
     """
+    profile_row = conn.execute(
+        "SELECT context FROM jev_api.profiles WHERE person_id = %s",
+        (person_id,),
+    ).fetchone()
+    if profile_row is None or not profile_row["context"]:
+        return set(existing_declared)
+    meta = decode(profile_row["context"])
+    if not isinstance(meta, dict) or "held_tech" not in meta:
+        return set(existing_declared)
+    raw_items = meta.get("held_tech")
+    if not isinstance(raw_items, list) or not raw_items:
+        return set()
+
+    tech_rows = conn.execute("SELECT tech_id, name FROM master.tech").fetchall()
+    valid_ids = {r["tech_id"] for r in tech_rows}
+    by_name = {lookup_key(r["name"]): r["tech_id"] for r in tech_rows if r["name"]}
+
+    alias_rows = conn.execute(
+        """SELECT v.alias_key, v.tech_id
+             FROM dictionary.rule_version v
+            WHERE v.entity_type = 'tech'
+              AND v.status = 'active'
+              AND v.tech_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM dictionary.rule_version newer
+                   WHERE newer.rule_id = v.rule_id AND newer.revision > v.revision
+              )"""
+    ).fetchall()
+    by_alias = {r["alias_key"]: r["tech_id"] for r in alias_rows if r["tech_id"] in valid_ids}
+
+    declared = set()
+    for item in raw_items:
+        if isinstance(item, dict):
+            direct = item.get("tech_id")
+            if isinstance(direct, str) and direct in valid_ids:
+                declared.add(direct)
+                continue
+            text = item.get("tech") or item.get("name")
+        elif isinstance(item, str):
+            text = item
+        else:
+            continue
+        if not isinstance(text, str) or not text.strip():
+            continue
+        cleaned = text.strip()
+        if cleaned in valid_ids:
+            declared.add(cleaned)
+            continue
+        key = lookup_key(cleaned)
+        matched = by_name.get(key) or by_alias.get(key)
+        if matched:
+            declared.add(matched)
+    return declared
+
+
+def sync_person_tech(conn, person_id, participations):
+    """확정 참여 구간 기술 + 원천 held_tech 기준으로 final.person_tech와 ops.outbox를 동기화한다."""
+    prev_rows = {
+        row["tech_id"]: row
+        for row in conn.execute(
+            """SELECT tech_id, proficiency, project_count, declared, publish_revision
+                 FROM final.person_tech
+                WHERE person_id = %s""",
+            (person_id,),
+        ).fetchall()
+    }
+    max_outbox_revs = {
+        row["aggregate_id"]: row["max_rev"]
+        for row in conn.execute(
+            """SELECT aggregate_id, MAX(publish_revision) AS max_rev
+                 FROM ops.outbox
+                WHERE aggregate = 'person_tech' AND person_id = %s
+                GROUP BY aggregate_id""",
+            (person_id,),
+        ).fetchall()
+    }
+
+    used = {}
+    for item in participations:
+        for seg in item.get("segments", []):
+            project_key = item.get("project_id") or seg["row_id"]
+            for tech_id in seg.get("tech_ids", []):
+                used.setdefault(tech_id, set()).add(project_key)
+
+    existing_declared = {tid for tid, row in prev_rows.items() if row["declared"]}
+    declared = _resolve_declared_techs(conn, person_id, existing_declared)
+
+    candidate_ids = sorted(declared | set(used.keys()))
+    if candidate_ids:
+        valid_ids = {
+            r["tech_id"]
+            for r in conn.execute(
+                "SELECT tech_id FROM master.tech WHERE tech_id = ANY(%s)",
+                (candidate_ids,),
+            ).fetchall()
+        }
+    else:
+        valid_ids = set()
+
+    desired = {}
+    for tech_id in candidate_ids:
+        if tech_id not in valid_ids:
+            continue
+        count = len(used.get(tech_id, ()))
+        desired[tech_id] = {
+            "proficiency": _proficiency(count),
+            "project_count": count,
+            "declared": tech_id in declared,
+        }
+
+    def agg_id_for(tid):
+        return f"{person_id}:{tid}"[:20]
+
+    def next_rev(tid):
+        prev_rev = prev_rows[tid]["publish_revision"] if tid in prev_rows else 0
+        return max(prev_rev, max_outbox_revs.get(agg_id_for(tid), 0)) + 1
+
+    for tech_id in sorted(prev_rows.keys() - desired.keys()):
+        conn.execute(
+            "DELETE FROM final.person_tech WHERE person_id = %s AND tech_id = %s",
+            (person_id, tech_id),
+        )
+        aid = agg_id_for(tech_id)
+        rev = next_rev(tech_id)
+        payload = encode({"person_id": person_id, "tech_id": tech_id})
+        conn.execute(
+            """INSERT INTO ops.outbox
+                 (aggregate, aggregate_id, person_id, publish_revision, event_type, payload, payload_hash)
+               VALUES ('person_tech', %s, %s, %s, 'DELETE', %s::jsonb, %s)""",
+            (aid, person_id, rev, payload, _sha256(payload)),
+        )
+
+    for tech_id, spec in sorted(desired.items()):
+        prev = prev_rows.get(tech_id)
+        if prev is not None and (
+            prev["proficiency"] == spec["proficiency"]
+            and prev["project_count"] == spec["project_count"]
+            and prev["declared"] == spec["declared"]
+        ):
+            continue
+        aid = agg_id_for(tech_id)
+        rev = next_rev(tech_id)
+        conn.execute(
+            """INSERT INTO final.person_tech
+                 (person_id, tech_id, proficiency, project_count, declared, publish_revision)
+               VALUES (%s, %s, %s, %s, %s, %s)
+               ON CONFLICT (person_id, tech_id) DO UPDATE
+               SET proficiency = EXCLUDED.proficiency,
+                   project_count = EXCLUDED.project_count,
+                   declared = EXCLUDED.declared,
+                   publish_revision = EXCLUDED.publish_revision""",
+            (person_id, tech_id, spec["proficiency"], spec["project_count"], spec["declared"], rev),
+        )
+        payload = encode({
+            "person_id": person_id,
+            "tech_id": tech_id,
+            "proficiency": spec["proficiency"],
+            "project_count": spec["project_count"],
+            "declared": spec["declared"],
+            "publish_revision": rev,
+        })
+        conn.execute(
+            """INSERT INTO ops.outbox
+                 (aggregate, aggregate_id, person_id, publish_revision, event_type, payload, payload_hash)
+               VALUES ('person_tech', %s, %s, %s, 'UPSERT', %s::jsonb, %s)""",
+            (aid, person_id, rev, payload, _sha256(payload)),
+        )
+
+
+def sync_final_participations(conn, person_id, participations, approved_by_row, *, deleted_ids, upserted_payloads):
+    """확정 참여 목록을 final.*(approval, participation, segment, role, tech, person_tech) 및 ops.outbox에 반영한다."""
     if not final_sync_enabled():
         return
 
@@ -277,13 +464,28 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
             row_id = seg["row_id"]
             src_rev = seg["source_revision"]
             snap_json = encode(approved)
-            approval_id = conn.execute(
-                """INSERT INTO final.approval
-                     (row_id, source_revision, career_revision, catalog_revision, approved_snapshot, snapshot_hash)
-                   VALUES (%s, %s, %s, %s, %s::jsonb, %s)
-                   RETURNING approval_id""",
-                (row_id, src_rev, career_rev, catalog_rev, snap_json, _sha256(snap_json)),
-            ).fetchone()["approval_id"]
+            snap_hash = _sha256(snap_json)
+            existing_approval = conn.execute(
+                """SELECT approval_id
+                     FROM final.approval
+                    WHERE row_id = %s
+                      AND source_revision = %s
+                      AND career_revision = %s
+                      AND snapshot_hash = %s
+                    ORDER BY approved_at DESC
+                    LIMIT 1""",
+                (row_id, src_rev, career_rev, snap_hash),
+            ).fetchone()
+            if existing_approval is not None:
+                approval_id = existing_approval["approval_id"]
+            else:
+                approval_id = conn.execute(
+                    """INSERT INTO final.approval
+                         (row_id, source_revision, career_revision, catalog_revision, approved_snapshot, snapshot_hash)
+                       VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                       RETURNING approval_id""",
+                    (row_id, src_rev, career_rev, catalog_rev, snap_json, snap_hash),
+                ).fetchone()["approval_id"]
 
             s_start = _parse_date(seg.get("period_start"))
             s_end = _parse_date(seg.get("period_end"))
@@ -323,3 +525,5 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
                    VALUES ('participation', %s, %s, %s, 'UPSERT', %s::jsonb, %s)""",
                 (pid, person_id, rev, payload, _sha256(payload)),
             )
+
+    sync_person_tech(conn, person_id, [entry[0] for entry in prepared])
