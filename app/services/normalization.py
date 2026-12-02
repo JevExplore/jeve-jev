@@ -1,7 +1,7 @@
 """Register current profile snapshots and queue only the rows that changed."""
 import re
 
-from app.db import encode
+from app.db import decode, encode
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_person_and_document, sync_source_row
 from jev_loop.data import to_date
@@ -137,7 +137,7 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
 
         person_id, rows = _profile_rows(profile)
         current = conn.execute(
-            "SELECT profile_revision, source_key FROM jev_api.profiles WHERE person_id = %s FOR UPDATE",
+            "SELECT profile_revision, source_key, context FROM jev_api.profiles WHERE person_id = %s FOR UPDATE",
             (person_id,),
         ).fetchone()
         current_revision = current["profile_revision"] if current is not None else 0
@@ -146,6 +146,11 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
                 f"프로필 버전이 다릅니다 (보낸 값 {expected_revision}, 지금 {current_revision}). 최신 프로필로 다시 보내세요.")
         context = _row_context(profile)
         profile_context = encode({key: value for key, value in profile.items() if key != "project"})
+        prev_meta = decode(current["context"]) if (current is not None and current["context"]) else {}
+        held_tech_changed = (
+            "held_tech" in profile
+            and (prev_meta.get("held_tech") if isinstance(prev_meta, dict) else None) != profile.get("held_tech")
+        )
         summary = _summary(person_id)
         current_source = current["source_key"] if current is not None else None
         if current_source is not None and current_source != source_key:
@@ -185,9 +190,11 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
                 _replace_row(conn, person_id, row_id, previous, None, context,
                              source_key, source_version, source_id)
                 summary["removed_row_ids"].append(row_id)
-        if summary["removed_row_ids"]:
+        if summary["removed_row_ids"] or (held_tech_changed and (current is not None or bool(profile.get("held_tech")))):
             rebuild_participations(conn, person_id)
-        revision = current_revision + (1 if summary["changed_row_ids"] or summary["removed_row_ids"] else 0)
+        revision = current_revision + (
+            1 if (summary["changed_row_ids"] or summary["removed_row_ids"] or held_tech_changed) else 0
+        )
         conn.execute("UPDATE jev_api.profiles SET profile_revision = %s WHERE person_id = %s",
                      (revision, person_id))
         summary["profile_revision"] = revision
