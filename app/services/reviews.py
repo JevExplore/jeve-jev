@@ -333,13 +333,20 @@ def dashboard_summary(db, top=10):
                JOIN jev_api.row_results AS results USING (row_id, revision)
                WHERE source.active = TRUE"""
         ).fetchall()
-        oldest_row = connection.execute(
-            """SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MIN(tasks.created_at))) / 86400)::integer AS days
+        oldest_rows = connection.execute(
+            """SELECT tasks.branch,
+                      FLOOR(EXTRACT(EPOCH FROM (now() - MIN(tasks.created_at))) / 86400)::integer AS days
                FROM jev_api.review_tasks AS tasks
                JOIN jev_api.source_rows AS source USING (row_id, revision)
-               WHERE source.active = TRUE AND tasks.status IN ('open', 'changes_requested')"""
-        ).fetchone()
-        oldest = oldest_row["days"] if oldest_row else None
+               WHERE source.active = TRUE AND tasks.status IN ('open', 'changes_requested')
+               GROUP BY tasks.branch"""
+        ).fetchall()
+        oldest_by_branch = dict.fromkeys(BRANCHES, None)
+        for row in oldest_rows:
+            if row["branch"] in oldest_by_branch:
+                oldest_by_branch[row["branch"]] = row["days"]
+        waiting_days = [days for days in oldest_by_branch.values() if days is not None]
+        oldest = max(waiting_days) if waiting_days else None
         daily = connection.execute(
             """SELECT to_char(created_at AT TIME ZONE 'Asia/Seoul', 'YYYY-MM-DD') AS day,
                       COUNT(*)::integer AS approved
@@ -362,13 +369,18 @@ def dashboard_summary(db, top=10):
             rows["pending"] += 1
         else:
             rows["reviewed"] += 1
-    pending_by_branch, bands, notations = dict.fromkeys(BRANCHES, 0), {"high": 0, "medium": 0, "low": 0}, {}
+    pending_by_branch = dict.fromkeys(BRANCHES, 0)
+    bands = {"high": 0, "medium": 0, "low": 0}
+    confidence_by_branch = {branch: {"high": 0, "medium": 0, "low": 0} for branch in BRANCHES}
+    notations = {}
     for task in tasks:
         if task["status"] not in ("open", "changes_requested"):
             continue
         card = decode(task["result"])["branches"][task["branch"]]
+        band = confidence_band(card)
         pending_by_branch[task["branch"]] += 1
-        bands[confidence_band(card)] += 1
+        bands[band] += 1
+        confidence_by_branch[task["branch"]][band] += 1
         for issue in card["issues"]:
             target = issue.get("target")
             if target:
@@ -380,7 +392,8 @@ def dashboard_summary(db, top=10):
                "approved": days.get((today - datetime.timedelta(days=offset)).isoformat(), 0)} for offset in range(6, -1, -1)]
     repeated = sorted(notations.items(), key=lambda item: (-item[1], item[0]))[:top]
     return {"timezone": "Asia/Seoul", "rows": rows, "pending_by_branch": pending_by_branch, "confidence_bands": bands,
-            "oldest_waiting_days": oldest, "daily_approvals": recent,
+            "confidence_by_branch": confidence_by_branch, "oldest_waiting_days": oldest,
+            "oldest_waiting_days_by_branch": oldest_by_branch, "daily_approvals": recent,
             "repeated_notations": [{"branch": branch, "text": text, "count": count} for (branch, text), count in repeated]}
 
 
@@ -394,7 +407,7 @@ def _names(resources, branch, codes):
 
 
 def list_changes(db, get_resources, limit=50, before=None):
-    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록과 막음(dictionary). 최신 순, before 커서로 이어 읽음."""
+    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록·비활성화·막음(dictionary). 최신 순, before 커서로 이어 읽음."""
     resources = get_resources()
     events = []
     with db.transaction(write=False) as connection:
@@ -439,9 +452,15 @@ def list_changes(db, get_resources, limit=50, before=None):
             branch = {"client": "client_project"}.get(rule["kind"], rule["kind"])
             cond = rule["conditions"] if isinstance(rule["conditions"], dict) else {}
             meta = cond.get("meta") if isinstance(cond.get("meta"), dict) else {}
+            if rule["status"] == "active":
+                action = "alias_add"
+            elif rule["status"] == "inactive":
+                action = "alias_deactivate"
+            else:
+                action = "alias_block"
             events.append({"id": f"dictionary:{rule['rule_id']}", "at": _iso(rule["created_at"]), "branch": branch,
                            "source": "dictionary",
-                           "action": "alias_add" if rule["status"] == "active" else "alias_block",
+                           "action": action,
                            "target": rule["alias_text"] or rule["alias_key"],
                            "results": _names(resources, branch, [rule["item_id"]] if rule["item_id"] else []),
                            "actor": meta.get("actor") or rule["origin"], "row_id": meta.get("row_id"),

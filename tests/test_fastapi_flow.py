@@ -525,19 +525,51 @@ class FastApiFlow(unittest.TestCase):
         summary = self.client.get("/dashboard/summary").json()
         self.assertEqual(summary["rows"], {"total": 2, "in_progress": 0, "auto": 1, "reviewed": 0, "pending": 1})
         self.assertEqual(summary["pending_by_branch"], {"client_project": 0, "tech": 0, "role": 1})
+        self.assertEqual(summary["confidence_by_branch"]["client_project"], {"high": 0, "medium": 0, "low": 0})
+        self.assertEqual(summary["confidence_by_branch"]["tech"], {"high": 0, "medium": 0, "low": 0})
+        self.assertEqual(sum(summary["confidence_by_branch"]["role"].values()), 1)
+        self.assertEqual(summary["confidence_by_branch"]["role"], summary["confidence_bands"])
         self.assertEqual(summary["repeated_notations"], [{"branch": "role", "text": "영문 약칭 확인", "count": 1}])
         self.assertEqual(len(summary["daily_approvals"]), 7)
         self.assertEqual(summary["oldest_waiting_days"], 0)
+        self.assertEqual(summary["oldest_waiting_days_by_branch"], {"client_project": None, "tech": None, "role": 0})
 
         card, = self.client.get("/reviews").json()
         self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"], register_alias=True).status_code, 200)
         summary = self.client.get("/dashboard/summary").json()
         self.assertEqual((summary["rows"]["reviewed"], summary["rows"]["pending"]), (1, 0))
+        self.assertEqual(summary["oldest_waiting_days"], None)
+        self.assertEqual(summary["oldest_waiting_days_by_branch"], {"client_project": None, "tech": None, "role": None})
         self.assertEqual(summary["daily_approvals"][-1]["approved"], 1)
+
+        # inactive(끄기) vs blocked(막기) 규칙이 alias_deactivate / alias_block으로 구분되는지 검증 (#51)
+        with self.db.transaction() as conn:
+            deactivated_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+            conn.execute(
+                """INSERT INTO dictionary.rule_version
+                     (rule_id, revision, entity_type, alias_key, alias_text, role_id, origin, status)
+                   VALUES (%s, 1, 'role', 'deact_test', 'DeactTest', 'R0003', 'user2', 'inactive')""",
+                (deactivated_id,),
+            )
+            blocked_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+            conn.execute(
+                """INSERT INTO dictionary.rule_version
+                     (rule_id, revision, entity_type, alias_key, alias_text, origin, status, block_reason)
+                   VALUES (%s, 1, 'role', 'block_test', 'BlockTest', 'jev', 'blocked', 'CONFLICT')""",
+                (blocked_id,),
+            )
 
         changes = self.client.get("/changes", params={"limit": 50}).json()["changes"]
         sources = {(c["source"], c["action"]) for c in changes}
-        self.assertTrue({("review", "approve"), ("dictionary", "alias_add"), ("auto", "auto_confirm")} <= sources)
+        self.assertTrue(
+            {
+                ("review", "approve"),
+                ("dictionary", "alias_add"),
+                ("dictionary", "alias_deactivate"),
+                ("dictionary", "alias_block"),
+                ("auto", "auto_confirm"),
+            } <= sources
+        )
         review = next(c for c in changes if c["source"] == "review")
         self.assertEqual((review["actor"], review["results"]), ("reviewer", [{"id": "R0003", "name": "개발자"}]))
         first = self.client.get("/changes", params={"limit": 1}).json()
