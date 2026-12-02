@@ -155,6 +155,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
     scan_cfg = s3_scan_config()
     scan_enabled = (not dry_run) and scan_cfg["enabled"] and bool(scan_cfg["bucket"])
     s3_client = make_s3_client() if scan_enabled else None
+    failed_versions = {}
     next_scan_at = 0.0
     if scan_enabled:
         LOGGER.info(
@@ -167,6 +168,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 try:
                     summary = scan_s3_prefix(
                         db, s3_client, bucket=scan_cfg["bucket"], prefix=scan_cfg["prefix"],
+                        failed_versions=failed_versions,
                     )
                     if summary["changed_profiles"] or summary["unchanged_profiles"] or summary["errors"]:
                         LOGGER.info(
@@ -195,9 +197,12 @@ def run_s3_scan(db, *, once):
     cfg = s3_scan_config()
     if not cfg["bucket"]:
         raise RuntimeError("S3 스캔 버킷(S3_BUCKET / JEVE_S3_SCAN_BUCKET / JEVE_RAW_BUCKET)이 설정되지 않았습니다.")
+    failed_versions = {}
     with closing(make_s3_client()) as s3:
         while True:
-            summary = scan_s3_prefix(db, s3, bucket=cfg["bucket"], prefix=cfg["prefix"])
+            summary = scan_s3_prefix(
+                db, s3, bucket=cfg["bucket"], prefix=cfg["prefix"], failed_versions=failed_versions,
+            )
             LOGGER.info(
                 "S3 스캔 완료: scanned=%d changed=%d unchanged=%d skipped=%d queued=%d errors=%d",
                 summary["scanned"], summary["changed_profiles"], summary["unchanged_profiles"],

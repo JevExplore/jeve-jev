@@ -43,11 +43,14 @@ class _FakePaginator:
         self.s3 = s3
 
     def paginate(self, Bucket, Prefix=""):
-        items = [
-            {"Key": key, "ETag": f'"{entry["etag"]}"'}
-            for key, entry in sorted(self.s3.objects.items())
-            if key.startswith(Prefix)
-        ]
+        items = []
+        for key, entry in sorted(self.s3.objects.items()):
+            if not key.startswith(Prefix):
+                continue
+            item = {"Key": key, "ETag": f'"{entry["etag"]}"'}
+            if "size" in entry:
+                item["Size"] = entry["size"]
+            items.append(item)
         yield {"Contents": items}
 
 
@@ -67,7 +70,7 @@ class _FakeS3:
         raw = entry["body"]
         if not isinstance(raw, bytes):
             raw = json.dumps(raw, ensure_ascii=False).encode("utf-8")
-        return {"Body": io.BytesIO(raw), "ETag": f'"{entry["etag"]}"'}
+        return {"Body": io.BytesIO(raw), "ETag": f'"{entry["etag"]}"', "ContentLength": len(raw)}
 
     def close(self):
         self.closed = True
@@ -172,3 +175,32 @@ class S3ScanFlow(unittest.TestCase):
         self.assertEqual(len(body["errors"]), 1)
         self.assertEqual(body["errors"][0]["key"], "n_data/n_raw/00_broken.json")
         self.assertTrue(s3.closed)
+
+    def test_failed_etag_suppressed_until_changed_and_oversized_skipped(self):
+        s3 = _FakeS3({
+            "n_data/n_raw/00_huge.json": {"etag": "huge-1", "size": 6 * 1024 * 1024, "body": b"{}"},
+            "n_data/n_raw/V9999.json": {"etag": "bad-1", "body": b"{broken"},
+        })
+        failed = {}
+
+        # 1) 최초 스캔: huge는 get_object 없이 FileTooLarge, V9999는 JSONDecodeError로 기록
+        first = scan_s3_prefix(self.db, s3, bucket="test-bucket", prefix="n_data/n_raw/", failed_versions=failed)
+        self.assertEqual(s3.get_calls, ["n_data/n_raw/V9999.json"])
+        self.assertEqual({(e["key"], e["error"]) for e in first["errors"]}, {
+            ("n_data/n_raw/00_huge.json", "FileTooLarge"),
+            ("n_data/n_raw/V9999.json", "JSONDecodeError"),
+        })
+
+        # 2) 같은 ETag로 재스캔: 둘 다 get_object 없이 skipped
+        s3.get_calls.clear()
+        second = scan_s3_prefix(self.db, s3, bucket="test-bucket", prefix="n_data/n_raw/", failed_versions=failed)
+        self.assertEqual(second["skipped"], 2)
+        self.assertEqual(second["errors"], [])
+        self.assertEqual(s3.get_calls, [])
+
+        # 3) V9999가 정상 JSON + 새 ETag로 수정되면 즉시 접수되고 failed 캐시에서 제거됨
+        s3.objects["n_data/n_raw/V9999.json"] = {"etag": "fixed-2", "body": profile(FIRST_ROW)}
+        third = scan_s3_prefix(self.db, s3, bucket="test-bucket", prefix="n_data/n_raw/", failed_versions=failed)
+        self.assertEqual(third["changed_profiles"], 1)
+        self.assertEqual(third["skipped"], 1)
+        self.assertNotIn("s3://test-bucket/n_data/n_raw/V9999.json", failed)

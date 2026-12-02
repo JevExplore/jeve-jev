@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 MISSING_OBJECT_CODES = {"NoSuchKey", "NoSuchVersion", "404"}
 DEFAULT_S3_SCAN_PREFIX = "n_data/n_raw/"
 DEFAULT_S3_SCAN_INTERVAL_SECONDS = 30
+MAX_S3_PROFILE_BYTES = 5 * 1024 * 1024  # 5MB 상한 (512Mi Pod OOM 방지)
 
 
 def s3_scan_config():
@@ -46,11 +47,22 @@ def _etag_version(raw_etag):
     return f"etag:{cleaned}" if cleaned else None
 
 
-def scan_s3_prefix(db, s3, *, bucket, prefix=DEFAULT_S3_SCAN_PREFIX, limit=None):
+def scan_s3_prefix(
+    db,
+    s3,
+    *,
+    bucket,
+    prefix=DEFAULT_S3_SCAN_PREFIX,
+    limit=None,
+    max_bytes=MAX_S3_PROFILE_BYTES,
+    failed_versions=None,
+):
     """S3 prefix 아래의 *.json 원천 프로필을 스캔해 신규·ETag 변경 파일만 접수한다.
 
-    이미 jev_api.profiles에 같은 source_key·source_version(etag)이 기록된 파일은 get_object 없이 건너뛴다.
-    개별 파일 오류는 격리해 나머지 파일 처리를 계속한다.
+    - 이미 jev_api.profiles에 같은 source_key·source_version(etag)이 기록된 파일은 get_object 없이 건너뛴다.
+    - max_bytes(기본 5MB) 초과 파일은 읽지 않고 errors에 기록한다.
+    - failed_versions 딕셔너리를 넘기면 JSON/검증/크기 오류 파일은 ETag가 바뀔 때까지 재시도를 생략한다.
+    - S3에서 삭제된 파일은 감지하지 않으며, 프로필 내 개별 이력 삭제는 수정된 JSON 재업로드로 반영한다.
     """
     with db.transaction(write=False) as conn:
         seen = {
@@ -81,10 +93,21 @@ def scan_s3_prefix(db, s3, *, bucket, prefix=DEFAULT_S3_SCAN_PREFIX, limit=None)
             if list_version is not None and seen.get(source_key) == list_version:
                 skipped += 1
                 continue
+            if failed_versions is not None and list_version is not None and failed_versions.get(source_key) == list_version:
+                skipped += 1
+                continue
             if limit is not None and fetched >= limit:
                 stop = True
                 break
+            listed_size = item.get("Size")
+            if isinstance(listed_size, int) and listed_size > max_bytes:
+                logger.warning("S3 원천 크기 상한 초과로 건너뜀 (key=%s, size=%d, max=%d)", key, listed_size, max_bytes)
+                if failed_versions is not None and list_version is not None:
+                    failed_versions[source_key] = list_version
+                errors.append({"key": key, "error": "FileTooLarge"})
+                continue
             fetched += 1
+            version = list_version
             try:
                 response = s3.get_object(Bucket=bucket, Key=key)
                 with closing(response["Body"]) as body:
@@ -92,9 +115,17 @@ def scan_s3_prefix(db, s3, *, bucket, prefix=DEFAULT_S3_SCAN_PREFIX, limit=None)
                     if version is not None and seen.get(source_key) == version:
                         skipped += 1
                         continue
-                    profile = json.loads(body.read())
+                    content_length = response.get("ContentLength")
+                    if isinstance(content_length, int) and content_length > max_bytes:
+                        raise OverflowError("FileTooLarge")
+                    raw_bytes = body.read(max_bytes + 1)
+                    if len(raw_bytes) > max_bytes:
+                        raise OverflowError("FileTooLarge")
+                    profile = json.loads(raw_bytes)
                 summary = ingest_profile(db, profile, source_key=source_key, source_version=version)
                 seen[source_key] = version
+                if failed_versions is not None:
+                    failed_versions.pop(source_key, None)
                 if summary.get("ignored_stale"):
                     skipped += 1
                 elif summary.get("changed_row_ids") or summary.get("removed_row_ids"):
@@ -102,6 +133,17 @@ def scan_s3_prefix(db, s3, *, bucket, prefix=DEFAULT_S3_SCAN_PREFIX, limit=None)
                     queued_jobs += len(summary.get("job_ids") or [])
                 else:
                     unchanged_profiles += 1
+            except OverflowError:
+                logger.warning("S3 원천 크기 상한 초과로 건너뜀 (key=%s, max=%d)", key, max_bytes)
+                if failed_versions is not None and version is not None:
+                    failed_versions[source_key] = version
+                errors.append({"key": key, "error": "FileTooLarge"})
+            except ValueError as error:
+                # JSONDecodeError, SourceConflict, 스키마 ValueError 등 같은 ETag에서는 반복 실패하는 영구 오류
+                logger.warning("S3 원천 스캔 건너뜀 (key=%s, error=%s)", key, type(error).__name__)
+                if failed_versions is not None and version is not None:
+                    failed_versions[source_key] = version
+                errors.append({"key": key, "error": type(error).__name__})
             except ClientError as error:
                 code = error.response.get("Error", {}).get("Code", "ClientError")
                 logger.warning("S3 원천 읽기 실패 (key=%s, code=%s)", key, code)
