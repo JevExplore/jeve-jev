@@ -63,8 +63,8 @@ spec:
             - { name: JEVE_API_MODE,                 value: "live" }
             - { name: PGSSLMODE,                     value: "require" }
             - { name: JEVE_SYNC_FINAL_RDS,           value: "true" }
-            # 배포 후 POST /normalization/s3/scan?limit=1로 unchanged_profiles=1, queued_jobs=0 확인 뒤 "true"로 전환
-            - { name: JEVE_S3_SCAN_ENABLED,          value: "false" }
+            # 12/02 POST /normalization/s3/scan?limit=1 실측(unchanged_profiles=1, queued_jobs=0) 확인 후 활성화 (#64)
+            - { name: JEVE_S3_SCAN_ENABLED,          value: "true" }
             - { name: JEVE_S3_SCAN_PREFIX,           value: "n_data/n_raw/" }
             - { name: JEVE_S3_SCAN_INTERVAL_SECONDS, value: "30" }
           envFrom:
