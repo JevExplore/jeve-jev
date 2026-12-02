@@ -19,6 +19,7 @@ from app.db import Database, decode, dsn_from_env, encode, register_alias, with_
 from app.rds_resources import load_resources_from_rds
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
+from app.services.refresh import process_next_refresh_job
 
 LOGGER = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
     resources = load_resources_from_rds(db)
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
     while True:
+        if process_next_refresh_job(db):
+            continue
         if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
             continue
         if once:
