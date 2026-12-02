@@ -34,6 +34,7 @@ spec:
             - { name: PGSSLMODE,           value: "require" }
             # 12/02 초기 200명(4,300행) jev_api 적재 및 final.* 100% 대조 완료 후 "true"로 전환 (#55)
             - { name: JEVE_SYNC_FINAL_RDS, value: "true" }
+            - { name: JEVE_S3_SCAN_PREFIX, value: "n_data/n_raw/" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
@@ -55,13 +56,16 @@ spec:
             timeoutSeconds: 3
         - name: jeve-jev-worker
           image: __IMAGE__
-          # SQS 미사용(SKALA 제약): RDS(PostgreSQL) 큐를 1초마다 폴링해 정규화 작업 처리
+          # SQS 미사용(SKALA 제약): S3 n_raw 주기 스캔(30초) + RDS 큐 1초 폴링으로 정규화 처리
           command: ["python", "-m", "app.workers"]
           env:
-            - { name: TZ,                  value: "Asia/Seoul" }
-            - { name: JEVE_API_MODE,       value: "live" }
-            - { name: PGSSLMODE,           value: "require" }
-            - { name: JEVE_SYNC_FINAL_RDS, value: "true" }
+            - { name: TZ,                            value: "Asia/Seoul" }
+            - { name: JEVE_API_MODE,                 value: "live" }
+            - { name: PGSSLMODE,                     value: "require" }
+            - { name: JEVE_SYNC_FINAL_RDS,           value: "true" }
+            - { name: JEVE_S3_SCAN_ENABLED,          value: "true" }
+            - { name: JEVE_S3_SCAN_PREFIX,           value: "n_data/n_raw/" }
+            - { name: JEVE_S3_SCAN_INTERVAL_SECONDS, value: "30" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
