@@ -31,6 +31,7 @@ spec:
           env:
             - { name: TZ,                  value: "Asia/Seoul" }
             - { name: JEVE_API_MODE,       value: "live" }
+            - { name: JEVE_AS_OF,          value: "20261201" }
             - { name: PGSSLMODE,           value: "require" }
             # 12/02 초기 200명(4,300행) jev_api 적재 및 final.* 100% 대조 완료 후 "true"로 전환 (#55)
             - { name: JEVE_SYNC_FINAL_RDS, value: "true" }
@@ -61,10 +62,11 @@ spec:
           env:
             - { name: TZ,                            value: "Asia/Seoul" }
             - { name: JEVE_API_MODE,                 value: "live" }
+            - { name: JEVE_AS_OF,                    value: "20261201" }
             - { name: PGSSLMODE,                     value: "require" }
             - { name: JEVE_SYNC_FINAL_RDS,           value: "true" }
-            # 배포 후 POST /normalization/s3/scan?limit=1로 unchanged_profiles=1, queued_jobs=0 확인 뒤 "true"로 전환
-            - { name: JEVE_S3_SCAN_ENABLED,          value: "false" }
+            # 12/02 S3 n_raw 200명 전체 스캔 실측(scanned=200, skipped=200, queued_jobs=0) 확인 후 활성화 (#64)
+            - { name: JEVE_S3_SCAN_ENABLED,          value: "true" }
             - { name: JEVE_S3_SCAN_PREFIX,           value: "n_data/n_raw/" }
             - { name: JEVE_S3_SCAN_INTERVAL_SECONDS, value: "30" }
           envFrom:
