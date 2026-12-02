@@ -98,8 +98,12 @@ def sync_source_row(conn, *, row_id, revision, source_id, person_id, raw_json):
     )
 
 
-def sync_work_career(conn, *, row_id, revision, result, review_status):
-    """work.career를 정규화 결과로 upsert한다 (기간이 유효한 행만 — CHECK 제약 보호)."""
+def sync_work_career(conn, *, row_id, revision, result, review_status, preserve_catalog_revision=False):
+    """work.career를 정규화 결과로 upsert한다 (기간이 유효한 행만 — CHECK 제약 보호).
+
+    preserve_catalog_revision=True일 때는 이미 존재하는 행의 evaluated_catalog_revision을 덮어쓰지 않아,
+    다른 행 때문에 사전 버전이 올라도 재판정하지 않은 행의 career.revision과 final.approval 재사용이 유지된다.
+    """
     common = result.get("common") or {}
     cp = (result.get("branches") or {}).get("client_project") or {}
     period_start = _parse_date(cp.get("period_start") or common.get("period_start"))
@@ -130,8 +134,27 @@ def sync_work_career(conn, *, row_id, revision, result, review_status):
     if exists is None:
         return
 
+    if preserve_catalog_revision:
+        catalog_set = "COALESCE(work.career.evaluated_catalog_revision, EXCLUDED.evaluated_catalog_revision)"
+        distinct_left = """(work.career.pre_hire, work.career.period_start, work.career.period_end,
+                  work.career.duration_months, work.career.period_end_type, work.career.load_phase,
+                  work.career.review_status, work.career.pending_branches)"""
+        distinct_right = """(EXCLUDED.pre_hire, EXCLUDED.period_start, EXCLUDED.period_end,
+                  EXCLUDED.duration_months, EXCLUDED.period_end_type, EXCLUDED.load_phase,
+                  EXCLUDED.review_status, EXCLUDED.pending_branches)"""
+    else:
+        catalog_set = "EXCLUDED.evaluated_catalog_revision"
+        distinct_left = """(work.career.pre_hire, work.career.period_start, work.career.period_end,
+                  work.career.duration_months, work.career.period_end_type, work.career.load_phase,
+                  work.career.review_status, work.career.pending_branches,
+                  work.career.evaluated_catalog_revision)"""
+        distinct_right = """(EXCLUDED.pre_hire, EXCLUDED.period_start, EXCLUDED.period_end,
+                  EXCLUDED.duration_months, EXCLUDED.period_end_type, EXCLUDED.load_phase,
+                  EXCLUDED.review_status, EXCLUDED.pending_branches,
+                  EXCLUDED.evaluated_catalog_revision)"""
+
     conn.execute(
-        """INSERT INTO work.career
+        f"""INSERT INTO work.career
              (row_id, source_revision, pre_hire, period_start, period_end, duration_months,
               period_end_type, load_phase, review_status, pending_branches,
               evaluated_catalog_revision, updated_at)
@@ -146,18 +169,9 @@ def sync_work_career(conn, *, row_id, revision, result, review_status):
                review_status = EXCLUDED.review_status,
                pending_branches = EXCLUDED.pending_branches,
                revision = work.career.revision + 1,
-               evaluated_catalog_revision = EXCLUDED.evaluated_catalog_revision,
+               evaluated_catalog_revision = {catalog_set},
                updated_at = now()
-           WHERE (work.career.pre_hire, work.career.period_start, work.career.period_end,
-                  work.career.duration_months, work.career.period_end_type, work.career.load_phase,
-                  work.career.review_status, work.career.pending_branches,
-                  work.career.evaluated_catalog_revision)
-                 IS DISTINCT FROM (
-                  EXCLUDED.pre_hire, EXCLUDED.period_start, EXCLUDED.period_end,
-                  EXCLUDED.duration_months, EXCLUDED.period_end_type, EXCLUDED.load_phase,
-                  EXCLUDED.review_status, EXCLUDED.pending_branches,
-                  EXCLUDED.evaluated_catalog_revision
-                 )""",
+           WHERE {distinct_left} IS DISTINCT FROM {distinct_right}""",
         (row_id, revision, pre_hire, period_start, period_end, duration,
          period_end_type, load_phase, review_status, pending_branches, catalog_rev),
     )
@@ -279,7 +293,10 @@ def sync_person_tech(conn, person_id, participations):
         }
 
     def agg_id_for(tid):
-        return f"{person_id}:{tid}"[:20]
+        aid = f"{person_id}:{tid}"
+        if len(aid) > 20:
+            raise ValueError(f"ops.outbox aggregate_id 길이 초과(최대 20자): {aid}")
+        return aid
 
     def next_rev(tid):
         prev_rev = prev_rows[tid]["publish_revision"] if tid in prev_rows else 0
@@ -392,7 +409,14 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
             approved = approved_by_row.get(row_id)
             if approved is None:
                 continue
-            sync_work_career(conn, row_id=row_id, revision=src_rev, result=approved, review_status="approved")
+            sync_work_career(
+                conn,
+                row_id=row_id,
+                revision=src_rev,
+                result=approved,
+                review_status="approved",
+                preserve_catalog_revision=True,
+            )
             career = conn.execute(
                 "SELECT revision FROM work.career WHERE row_id = %s AND source_revision = %s",
                 (row_id, src_rev),

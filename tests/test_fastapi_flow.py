@@ -926,28 +926,54 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(oracle_del, 1)
 
     def test_final_approval_reused_when_snapshot_unchanged(self):
-        """같은 사람의 다른 행 때문에 재계산돼도 스냅샷이 같은 행은 final.approval을 재사용한다 (#57)."""
+        """다른 행 승인이나 사전 버전 증가 뒤 재계산돼도 스냅샷이 같은 행은 final.approval을 재사용한다 (#57)."""
         self.submit(FIRST_ROW)
         self.process()
         with self.db.transaction(write=False) as conn:
             first_approvals = conn.execute(
                 "SELECT approval_id FROM final.approval WHERE row_id = %s", (FIRST_ROW["row_id"],)
             ).fetchall()
-            first_career_rev = conn.execute(
-                "SELECT revision FROM work.career WHERE row_id = %s", (FIRST_ROW["row_id"],)
-            ).fetchone()["revision"]
+            first_career = conn.execute(
+                "SELECT revision, evaluated_catalog_revision FROM work.career WHERE row_id = %s", (FIRST_ROW["row_id"],)
+            ).fetchone()
         self.assertEqual(len(first_approvals), 1)
 
-        # 두 번째 행 추가로 person 전체 rebuild_participations 발생
+        # 다른 작업으로 dictionary.catalog.revision이 증가한 상태에서 두 번째 행 추가로 rebuild_participations 발생
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE dictionary.catalog SET revision = revision + 1 WHERE catalog_id = 1")
         self.submit(FIRST_ROW, SECOND_ROW)
         self.process()
         with self.db.transaction(write=False) as conn:
             after_approvals = conn.execute(
                 "SELECT approval_id FROM final.approval WHERE row_id = %s", (FIRST_ROW["row_id"],)
             ).fetchall()
-            after_career_rev = conn.execute(
-                "SELECT revision FROM work.career WHERE row_id = %s", (FIRST_ROW["row_id"],)
-            ).fetchone()["revision"]
+            after_career = conn.execute(
+                "SELECT revision, evaluated_catalog_revision FROM work.career WHERE row_id = %s", (FIRST_ROW["row_id"],)
+            ).fetchone()
         self.assertEqual(len(after_approvals), 1)
         self.assertEqual(after_approvals[0]["approval_id"], first_approvals[0]["approval_id"])
-        self.assertEqual(after_career_rev, first_career_rev)
+        self.assertEqual(after_career["revision"], first_career["revision"])
+        self.assertEqual(after_career["evaluated_catalog_revision"], first_career["evaluated_catalog_revision"])
+
+    def test_new_profile_with_held_tech_syncs_person_tech_immediately(self):
+        """신규 프로필이 프로젝트 없이 held_tech만 갖고 들어와도 final.person_tech와 ops.outbox에 즉시 반영된다 (#57)."""
+        resp = self.client.put(
+            "/normalization/profiles/V9998",
+            json={"person_id": "V9998", "ax_start_year": "20200101", "project": [], "held_tech": [{"tech": "Oracle"}]},
+        )
+        self.assertEqual(resp.status_code, 202, resp.text)
+        self.assertEqual(resp.json()["profile_revision"], 1)
+
+        with self.db.transaction(write=False) as conn:
+            rows = conn.execute(
+                "SELECT tech_id, proficiency, project_count, declared, publish_revision "
+                "FROM final.person_tech WHERE person_id = 'V9998'"
+            ).fetchall()
+            outbox = conn.execute(
+                "SELECT aggregate_id, event_type FROM ops.outbox WHERE aggregate = 'person_tech' AND person_id = 'V9998'"
+            ).fetchall()
+        self.assertEqual(
+            [(r["tech_id"], r["proficiency"], r["project_count"], r["declared"], r["publish_revision"]) for r in rows],
+            [("S0070", "하", 0, True, 1)],
+        )
+        self.assertEqual([(o["aggregate_id"], o["event_type"]) for o in outbox], [("V9998:S0070", "UPSERT")])

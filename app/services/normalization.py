@@ -190,9 +190,11 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
                 _replace_row(conn, person_id, row_id, previous, None, context,
                              source_key, source_version, source_id)
                 summary["removed_row_ids"].append(row_id)
-        if summary["removed_row_ids"] or (held_tech_changed and current is not None):
+        if summary["removed_row_ids"] or (held_tech_changed and (current is not None or bool(profile.get("held_tech")))):
             rebuild_participations(conn, person_id)
-        revision = current_revision + (1 if summary["changed_row_ids"] or summary["removed_row_ids"] else 0)
+        revision = current_revision + (
+            1 if (summary["changed_row_ids"] or summary["removed_row_ids"] or held_tech_changed) else 0
+        )
         conn.execute("UPDATE jev_api.profiles SET profile_revision = %s WHERE person_id = %s",
                      (revision, person_id))
         summary["profile_revision"] = revision
