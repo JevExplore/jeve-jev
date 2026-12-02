@@ -1,7 +1,7 @@
 """Apply User2 decisions to the current source revision and keep an audit record."""
 import datetime
 
-from app.db import AliasConflict, LATEST_RULES_SQL, decode, encode, register_alias
+from app.db import AliasConflict, decode, encode, register_alias
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
 from jev_loop.client_project import project_covers_period
@@ -447,7 +447,16 @@ def list_changes(db, get_resources, limit=50, before=None):
                                "results": _names(resources, branch, codes), "actor": None,
                                "row_id": row["row_id"], "person_id": row["person_id"], "note": None})
         for rule in connection.execute(
-            LATEST_RULES_SQL + " AND v.origin <> 'baseline'"
+            """SELECT v.rule_id, v.revision, v.entity_type AS kind, v.alias_key, v.alias_text,
+                      CASE v.entity_type
+                          WHEN 'client' THEN v.client_id
+                          WHEN 'tech' THEN v.tech_id
+                          WHEN 'role' THEN v.role_id
+                      END AS item_id,
+                      v.origin, v.status, v.block_reason, v.conditions, v.created_at
+                 FROM dictionary.rule_version v
+                WHERE v.entity_type IN ('client', 'tech', 'role')
+                  AND v.origin <> 'baseline'"""
         ).fetchall():
             branch = {"client": "client_project"}.get(rule["kind"], rule["kind"])
             cond = rule["conditions"] if isinstance(rule["conditions"], dict) else {}
@@ -458,8 +467,8 @@ def list_changes(db, get_resources, limit=50, before=None):
                 action = "alias_deactivate"
             else:
                 action = "alias_block"
-            events.append({"id": f"dictionary:{rule['rule_id']}", "at": _iso(rule["created_at"]), "branch": branch,
-                           "source": "dictionary",
+            events.append({"id": f"dictionary:{rule['rule_id']}:{rule['revision']}", "at": _iso(rule["created_at"]),
+                           "branch": branch, "source": "dictionary",
                            "action": action,
                            "target": rule["alias_text"] or rule["alias_key"],
                            "results": _names(resources, branch, [rule["item_id"]] if rule["item_id"] else []),

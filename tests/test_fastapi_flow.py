@@ -542,14 +542,15 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(summary["oldest_waiting_days_by_branch"], {"client_project": None, "tech": None, "role": None})
         self.assertEqual(summary["daily_approvals"][-1]["approved"], 1)
 
-        # inactive(끄기) vs blocked(막기) 규칙이 alias_deactivate / alias_block으로 구분되는지 검증 (#51)
+        # rev 1 active -> rev 2 inactive(끄기) 이력이 둘 다 남고, blocked(막기)와 구분되는지 검증 (#51)
         with self.db.transaction() as conn:
-            deactivated_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+            toggled_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
             conn.execute(
                 """INSERT INTO dictionary.rule_version
                      (rule_id, revision, entity_type, alias_key, alias_text, role_id, origin, status)
-                   VALUES (%s, 1, 'role', 'deact_test', 'DeactTest', 'R0003', 'user2', 'inactive')""",
-                (deactivated_id,),
+                   VALUES (%s, 1, 'role', 'deact_test', 'DeactTest', 'R0003', 'user2', 'active'),
+                          (%s, 2, 'role', 'deact_test', 'DeactTest', 'R0003', 'user2', 'inactive')""",
+                (toggled_id, toggled_id),
             )
             blocked_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
             conn.execute(
@@ -569,6 +570,11 @@ class FastApiFlow(unittest.TestCase):
                 ("dictionary", "alias_block"),
                 ("auto", "auto_confirm"),
             } <= sources
+        )
+        toggled_events = {c["id"]: c["action"] for c in changes if c["id"].startswith(f"dictionary:{toggled_id}:")}
+        self.assertEqual(
+            toggled_events,
+            {f"dictionary:{toggled_id}:1": "alias_add", f"dictionary:{toggled_id}:2": "alias_deactivate"},
         )
         review = next(c for c in changes if c["source"] == "review")
         self.assertEqual((review["actor"], review["results"]), ("reviewer", [{"id": "R0003", "name": "개발자"}]))
