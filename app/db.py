@@ -272,7 +272,8 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
             raise AliasConflict(f"'{text}'는 시작 사전에서 문맥이 있어야 정하는 표기라 사전에 넣지 않습니다. 승인만 하세요.")
         return "skipped"
 
-    # 같은 (kind, key)에 대한 동시 등록 시 중복 dictionary.rule 생성 방지
+    # jeve-server와 동일한 잠금 순서(dict:catalog -> dict:{kind}:{key})로 교착 및 중복 rule 생성 방지
+    connection.execute("SELECT pg_advisory_xact_lock(hashtext('dict:catalog'))")
     connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"dict:{kind}:{key}",))
 
     column = TARGET_COLUMN[kind]
