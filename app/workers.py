@@ -78,7 +78,17 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
                                AND active = TRUE)""",
             ("failed" if error else "completed", error, job["job_id"], job["lease_token"]),
         )
-        if update.rowcount != 1 or error:
+        if update.rowcount != 1:
+            return
+        if error:
+            connection.execute(
+                """UPDATE ops.refresh_target
+                      SET status = 'failed'
+                    WHERE row_id = %s
+                      AND expected_source_revision < %s
+                      AND status = 'queued'""",
+                (job["row_id"], job["revision"]),
+            )
             return
         connection.execute(
             """INSERT INTO jev_api.row_results (row_id, revision, person_id, result, created_at)
@@ -106,6 +116,14 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
                 register_alias(connection, resources, kind, text, item_id, "jev", row_id=job["row_id"])
         if is_approved(result):
             rebuild_participations(connection, job["person_id"])
+        connection.execute(
+            """UPDATE ops.refresh_target
+                  SET status = 'done'
+                WHERE row_id = %s
+                  AND expected_source_revision < %s
+                  AND status = 'queued'""",
+            (job["row_id"], job["revision"]),
+        )
 
 
 def process_next(db, resources, ask_jev, as_of, *, strict_period=False):

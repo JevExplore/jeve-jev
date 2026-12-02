@@ -1,4 +1,7 @@
-"""ops.refresh_job(RULE_CHANGE)을 소비해 영향 받는 활성 원천 행을 재판정 큐에 등록한다."""
+"""ops.refresh_job(RULE_CHANGE)을 소비해 영향 받는 활성 원천 행을 재판정 큐에 등록한다.
+
+재판정은 행 단위(source_rows revision + 1)로 수행되며, 영향 받는 행의 모든 갈래가 최신 RDS 사전 기준으로 다시 평가된다.
+"""
 
 import logging
 import re
@@ -11,10 +14,13 @@ LOGGER = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
 DEFAULT_LEASE_SECONDS = 600
+DEFAULT_RETRY_BACKOFF_SECONDS = 5
 BRANCH_FOR_ENTITY = {"client": "client_project", "tech": "tech", "role": "role"}
 RAW_FIELD_FOR_ENTITY = {"client": "client", "tech": "tech", "role": "role"}
-TOKEN_SPLIT_RE = re.compile(r"[,/;\n]+")
+# field_pipeline.CLEAN_SEPARATOR(", |/ |;") 포함: "CI/CD/ Oracle"에서 "CI/CD"를 보존하며 분리
+CLEAN_SEP_RE = re.compile(r",\s*|/\s+|;\s*|\n+")
 PIECE_SPLIT_RE = re.compile(r"(?:,\s*|;\s*|\s+/\s+|\n+)")
+TOKEN_SPLIT_RE = re.compile(r"[,/;\n]+")
 
 
 def _raw_matches_alias(raw_obj, entity_type, alias_key):
@@ -30,7 +36,7 @@ def _raw_matches_alias(raw_obj, entity_type, alias_key):
     if lookup_key(cleaned) == alias_key:
         return True
     if entity_type in ("tech", "role"):
-        for splitter in (PIECE_SPLIT_RE, TOKEN_SPLIT_RE):
+        for splitter in (CLEAN_SEP_RE, PIECE_SPLIT_RE, TOKEN_SPLIT_RE):
             for part in splitter.split(cleaned):
                 if part.strip() and lookup_key(part) == alias_key:
                     return True
@@ -88,10 +94,10 @@ def claim_refresh_job(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
 
 def _find_affected_rows(conn, *, job_id, entity_type, alias_key):
     branch = BRANCH_FOR_ENTITY[entity_type]
-    already_queued = {
+    already_handled = {
         r["row_id"]
         for r in conn.execute(
-            "SELECT row_id FROM ops.refresh_target WHERE job_id = %s AND status = 'queued'",
+            "SELECT row_id FROM ops.refresh_target WHERE job_id = %s",
             (job_id,),
         ).fetchall()
     }
@@ -107,7 +113,7 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key):
 
     matched = []
     for row in rows:
-        if row["row_id"] in already_queued:
+        if row["row_id"] in already_handled:
             continue
         raw_obj = decode(row["raw"])
         result_obj = decode(row["result"]) if row["result"] else None
@@ -116,11 +122,28 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key):
     return matched
 
 
-def _requeue_person_rows(conn, *, job_id, person_id, candidate_row_ids):
+def _requeue_person_rows(conn, *, job_id, attempt_count, person_id, candidate_revisions):
     """한 사람의 영향 행들을 잠금 아래 새 revision으로 승격해 재판정 큐에 넣는다."""
+    # lease 만료로 다른 워커가 이 작업을 재선점했으면 아무것도 수정하지 않고 중단
+    owned = conn.execute(
+        """SELECT 1 FROM ops.refresh_job
+            WHERE job_id = %s AND status = 'running' AND attempt_count = %s
+            FOR SHARE""",
+        (job_id, attempt_count),
+    ).fetchone()
+    if owned is None:
+        return 0, False
+
     conn.execute("SELECT 1 FROM jev_api.profiles WHERE person_id = %s FOR UPDATE", (person_id,))
     queued_count = 0
-    for row_id in sorted(candidate_row_ids):
+    for row_id in sorted(candidate_revisions.keys()):
+        expected_rev = int(candidate_revisions[row_id])
+        if conn.execute(
+            "SELECT 1 FROM ops.refresh_target WHERE job_id = %s AND row_id = %s",
+            (job_id, row_id),
+        ).fetchone() is not None:
+            continue
+
         current = conn.execute(
             """SELECT row_id, revision, person_id, raw, context, source_key, source_version
                  FROM jev_api.source_rows
@@ -129,7 +152,7 @@ def _requeue_person_rows(conn, *, job_id, person_id, candidate_row_ids):
                 LIMIT 1""",
             (row_id,),
         ).fetchone()
-        if current is None:
+        if current is None or int(current["revision"]) != expected_rev:
             continue
         prev_rev = int(current["revision"])
         new_rev = prev_rev + 1
@@ -146,7 +169,7 @@ def _requeue_person_rows(conn, *, job_id, person_id, candidate_row_ids):
                      (job_id, row_id, expected_source_revision, expected_career_revision,
                       expected_catalog_revision, status)
                    VALUES (%s, %s, %s, %s, %s, 'queued')
-                   ON CONFLICT (job_id, row_id) DO UPDATE SET status = 'queued'""",
+                   ON CONFLICT (job_id, row_id) DO NOTHING""",
                 (job_id, row_id, prev_rev, career["revision"], career["evaluated_catalog_revision"]),
             )
 
@@ -192,15 +215,21 @@ def _requeue_person_rows(conn, *, job_id, person_id, candidate_row_ids):
             (row_id, new_rev),
         )
         queued_count += 1
-    return queued_count
+    return queued_count, True
 
 
-def process_next_refresh_job(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
+def process_next_refresh_job(
+    db,
+    *,
+    lease_seconds=DEFAULT_LEASE_SECONDS,
+    retry_backoff_seconds=DEFAULT_RETRY_BACKOFF_SECONDS,
+):
     """대기 중인 RULE_CHANGE 재판정 작업 하나를 처리한다. 처리한 작업이 있으면 True."""
     job = claim_refresh_job(db, lease_seconds=lease_seconds)
     if job is None:
         return False
     job_id = job["job_id"]
+    attempt_count = job["attempt_count"]
     try:
         with db.transaction(write=False) as conn:
             rule = None
@@ -225,30 +254,48 @@ def process_next_refresh_job(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
 
         by_person = {}
         for row in matched:
-            by_person.setdefault(row["person_id"], []).append(row["row_id"])
+            by_person.setdefault(row["person_id"], {})[row["row_id"]] = int(row["revision"])
 
         total_queued = 0
         for person_id in sorted(by_person.keys()):
             with db.transaction() as conn:
-                total_queued += _requeue_person_rows(
+                queued, still_owned = _requeue_person_rows(
                     conn,
                     job_id=job_id,
+                    attempt_count=attempt_count,
                     person_id=person_id,
-                    candidate_row_ids=by_person[person_id],
+                    candidate_revisions=by_person[person_id],
                 )
+                if not still_owned:
+                    LOGGER.warning("재판정 작업 %s 소유권 상실(attempt=%d)로 중단", job_id, attempt_count)
+                    return True
+                total_queued += queued
 
         with db.transaction() as conn:
             conn.execute(
-                "UPDATE ops.refresh_job SET status = 'done', lease_expires_at = NULL WHERE job_id = %s",
-                (job_id,),
+                """UPDATE ops.refresh_job
+                      SET status = 'done', lease_expires_at = NULL
+                    WHERE job_id = %s AND status = 'running' AND attempt_count = %s""",
+                (job_id, attempt_count),
             )
         LOGGER.info("재판정 작업 %s 완료 (재큐잉 %d건)", job_id, total_queued)
     except Exception:
         LOGGER.exception("재판정 작업 %s 처리 실패", job_id)
-        next_status = "failed" if job["attempt_count"] >= MAX_ATTEMPTS else "pending"
         with db.transaction() as conn:
-            conn.execute(
-                "UPDATE ops.refresh_job SET status = %s, lease_expires_at = NULL WHERE job_id = %s",
-                (next_status, job_id),
-            )
+            if attempt_count >= MAX_ATTEMPTS:
+                conn.execute(
+                    """UPDATE ops.refresh_job
+                          SET status = 'failed', lease_expires_at = NULL
+                        WHERE job_id = %s AND status = 'running' AND attempt_count = %s""",
+                    (job_id, attempt_count),
+                )
+            else:
+                # 짧은 백오프 뒤 lease 만료 재선점으로 재시도 (워커 루프 즉시 소진 방지)
+                conn.execute(
+                    """UPDATE ops.refresh_job
+                          SET status = 'running',
+                              lease_expires_at = now() + make_interval(secs => %s)
+                        WHERE job_id = %s AND status = 'running' AND attempt_count = %s""",
+                    (retry_backoff_seconds, job_id, attempt_count),
+                )
     return True

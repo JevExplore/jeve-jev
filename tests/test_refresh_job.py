@@ -1,6 +1,8 @@
 """ops.refresh_job(RULE_CHANGE) 소비 및 재판정 워커 통합 테스트 (#60)."""
 
 import unittest
+from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from tests.test_fastapi_flow import (
     FIRST_ROW,
@@ -21,25 +23,38 @@ if PG_READY:
     from app.db import Database, dsn_from_env
     from app.main import create_app
     from app.rds_resources import load_resources_from_rds
-    from app.services.refresh import MAX_ATTEMPTS, process_next_refresh_job
+    from app.services.refresh import (
+        MAX_ATTEMPTS,
+        _raw_matches_alias,
+        _requeue_person_rows,
+        process_next_refresh_job,
+    )
     from app.workers import process_next
     from tests.test_jev_loop_project_row import RESOURCES
 
 
-def _cleanup_refresh(conn):
+def _is_local_pg():
+    if not PG_READY:
+        return False
+    host = (urlsplit(dsn_from_env()).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+LOCAL_PG_READY = _is_local_pg()
+
+
+def _cleanup_test_refresh_rows(conn, rule_ids=(), job_ids=()):
     conn.execute("DELETE FROM ops.refresh_target WHERE row_id LIKE 'V999%%'")
-    conn.execute(
-        """DELETE FROM ops.refresh_job
-            WHERE trigger_type = 'RULE_CHANGE'
-              AND (rule_id IS NULL OR rule_id IN (
-                  SELECT rule_id FROM dictionary.rule_version WHERE origin <> 'baseline'
-              ))"""
-    )
+    if job_ids:
+        conn.execute("DELETE FROM ops.refresh_target WHERE job_id = ANY(%s)", (list(job_ids),))
+        conn.execute("DELETE FROM ops.refresh_job WHERE job_id = ANY(%s)", (list(job_ids),))
+    if rule_ids:
+        conn.execute("DELETE FROM ops.refresh_job WHERE rule_id = ANY(%s)", (list(rule_ids),))
     conn.execute("DELETE FROM final.person_tech WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     _reset_test_state(conn)
 
 
-@unittest.skipUnless(PG_READY, "API 의존성(psycopg/fastapi/httpx)과 로컬 PostgreSQL이 필요합니다.")
+@unittest.skipUnless(LOCAL_PG_READY, "로컬 PostgreSQL(localhost/127.0.0.1)과 API 의존성이 필요합니다.")
 class RefreshJobFlow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -51,20 +66,30 @@ class RefreshJobFlow(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         with cls.db.transaction() as conn:
-            _cleanup_refresh(conn)
+            _cleanup_test_refresh_rows(conn)
         cls.db.close()
 
     def setUp(self):
+        self._created_rule_ids = []
+        self._created_job_ids = []
         with self.db.transaction() as conn:
-            _cleanup_refresh(conn)
+            _cleanup_test_refresh_rows(conn)
         client = TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES))
         self.client = client.__enter__()
+        self.addCleanup(self._cleanup_created)
         self.addCleanup(client.__exit__, None, None, None)
 
-    def _insert_alias_and_refresh_job(self, entity_type, col, alias_key, alias_text, target_id, *, rule_id=None, revision=1, status="active"):
+    def _cleanup_created(self):
+        with self.db.transaction() as conn:
+            _cleanup_test_refresh_rows(conn, self._created_rule_ids, self._created_job_ids)
+
+    def _insert_alias_and_refresh_job(
+        self, entity_type, col, alias_key, alias_text, target_id, *, rule_id=None, revision=1, status="active"
+    ):
         with self.db.transaction() as conn:
             if rule_id is None:
                 rule_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+                self._created_rule_ids.append(rule_id)
             conn.execute(
                 f"""INSERT INTO dictionary.rule_version
                       (rule_id, revision, entity_type, alias_key, alias_text, {col}, origin, status)
@@ -77,7 +102,14 @@ class RefreshJobFlow(unittest.TestCase):
                    RETURNING job_id""",
                 (rule_id,),
             ).fetchone()["job_id"]
+            self._created_job_ids.append(job_id)
         return rule_id, job_id
+
+    def test_clean_separator_matches_slash_space_composite_alias(self):
+        """field_pipeline의 CLEAN_SEPARATOR('/ ') 기준으로 'CI/CD/ Oracle'에서 'ci/cd'를 매칭한다."""
+        self.assertTrue(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "ci/cd"))
+        self.assertTrue(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "oracle"))
+        self.assertFalse(_raw_matches_alias({"tech": "Java, Spring"}, "tech", "oracle"))
 
     def test_alias_add_and_deactivate_refresh_requeues_only_affected_rows(self):
         pending_row = dict(FIRST_ROW, row_id="V9999-001", tech="오라클DB")
@@ -88,7 +120,6 @@ class RefreshJobFlow(unittest.TestCase):
         self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
         self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
 
-        # 초기 상태: V9999-001은 tech 검토 대기, V9999-002는 자동 확정
         open_cards = self.client.get("/reviews").json()
         self.assertEqual([(c["row_id"], c["branch"]) for c in open_cards], [("V9999-001", "tech")])
 
@@ -113,7 +144,7 @@ class RefreshJobFlow(unittest.TestCase):
         self.assertEqual([(t["row_id"], t["status"]) for t in targets], [("V9999-001", "queued")])
         self.assertEqual(revs, {"V9999-001": 2, "V9999-002": 1})
 
-        # 재큐잉된 V9999-001만 워커가 재판정 -> 최신 RDS 사전으로 자동 확정됨
+        # 재큐잉된 V9999-001만 워커가 재판정 -> 최신 RDS 사전으로 자동 확정되고 refresh_target도 done으로 전이됨
         self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
         self.assertFalse(process_next(self.db, rds_resources, ask_jev, "20261201"))
         self.assertEqual(self.client.get("/reviews").json(), [])
@@ -122,7 +153,12 @@ class RefreshJobFlow(unittest.TestCase):
                 r["tech_id"]
                 for r in conn.execute("SELECT tech_id FROM final.segment_tech WHERE row_id = 'V9999-001'").fetchall()
             ]
+            target_after = conn.execute(
+                "SELECT status FROM ops.refresh_target WHERE job_id = %s AND row_id = 'V9999-001'",
+                (add_job_id,),
+            ).fetchone()["status"]
         self.assertEqual(seg_techs, ["S0070"])
+        self.assertEqual(target_after, "done")
 
         # 2) 관리자가 '오라클DB' 별칭 비활성화 + ops.refresh_job(RULE_CHANGE) 적재
         _, deact_job_id = self._insert_alias_and_refresh_job(
@@ -133,13 +169,52 @@ class RefreshJobFlow(unittest.TestCase):
 
         with self.db.transaction(write=False) as conn:
             deact_status = conn.execute("SELECT status FROM ops.refresh_job WHERE job_id = %s", (deact_job_id,)).fetchone()["status"]
+            deact_target = conn.execute(
+                "SELECT status FROM ops.refresh_target WHERE job_id = %s AND row_id = 'V9999-001'",
+                (deact_job_id,),
+            ).fetchone()["status"]
         self.assertEqual(deact_status, "done")
+        self.assertEqual(deact_target, "done")
         reopened = self.client.get("/reviews").json()
         self.assertEqual([(c["row_id"], c["branch"]) for c in reopened], [("V9999-001", "tech")])
+
+    def test_stale_attempt_cannot_mutate_rows_and_transient_error_backs_off(self):
+        row = dict(FIRST_ROW, row_id="V9999-001", tech="오라클DB")
+        self.assertEqual(self.client.put(PROFILE_PATH, json=profile(row)).status_code, 202)
+        rds_resources = load_resources_from_rds(self.db)
+        self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
+
+        _, job_id = self._insert_alias_and_refresh_job("tech", "tech_id", "오라클db", "오라클DB", "S0070")
+
+        # 1) 일시 오류 시 백오프 lease를 걸어 즉시 재선점(루프 3회 소진)을 막는다
+        with patch("app.services.refresh._requeue_person_rows", side_effect=RuntimeError("transient")):
+            self.assertTrue(process_next_refresh_job(self.db, retry_backoff_seconds=60))
+        with self.db.transaction(write=False) as conn:
+            job_row = conn.execute(
+                "SELECT status, attempt_count, lease_expires_at > now() AS future_lease FROM ops.refresh_job WHERE job_id = %s",
+                (job_id,),
+            ).fetchone()
+        self.assertEqual(job_row["status"], "running")
+        self.assertEqual(job_row["attempt_count"], 1)
+        self.assertTrue(job_row["future_lease"])
+        # 백오프 중에는 다시 선점되지 않음
+        self.assertFalse(process_next_refresh_job(self.db))
+
+        # 2) 소유권 상실(attempt_count 불일치) 워커는 행을 수정하지 않음
+        with self.db.transaction() as conn:
+            queued, owned = _requeue_person_rows(
+                conn,
+                job_id=job_id,
+                attempt_count=99,
+                person_id=PERSON_ID,
+                candidate_revisions={"V9999-001": 1},
+            )
+        self.assertEqual((queued, owned), (0, False))
 
     def test_expired_lease_recovery_and_max_attempts_marks_failed(self):
         with self.db.transaction() as conn:
             rule_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+            self._created_rule_ids.append(rule_id)
             conn.execute(
                 """INSERT INTO dictionary.rule_version
                      (rule_id, revision, entity_type, alias_key, alias_text, tech_id, origin, status)
@@ -158,10 +233,10 @@ class RefreshJobFlow(unittest.TestCase):
                    RETURNING job_id""",
                 (rule_id, MAX_ATTEMPTS),
             ).fetchone()["job_id"]
+            self._created_job_ids.extend([expired_id, exhausted_id])
 
-        # 만료된 running 작업 복구 처리
+        # 만료된 running 작업 복구 처리 (최대 시도 초과 작업이 앞에 있어도 failed 처리 후 이어서 처리)
         self.assertTrue(process_next_refresh_job(self.db))
-        # 최대 시도 횟수 초과 작업은 failed로 전환 후 종료
         self.assertFalse(process_next_refresh_job(self.db))
 
         with self.db.transaction(write=False) as conn:
