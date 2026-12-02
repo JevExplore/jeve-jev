@@ -147,17 +147,70 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
 
 
 def run_normalizer(db, *, dry_run, once, strict_period=False):
+    from app.s3_source import make_s3_client, s3_scan_config, scan_s3_prefix
+
     as_of = as_of_date()
     resources = load_resources_from_rds(db)
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
-    while True:
-        if process_next_refresh_job(db):
-            continue
-        if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
-            continue
-        if once:
-            return
-        time.sleep(1)
+    scan_cfg = s3_scan_config()
+    scan_enabled = (not dry_run) and scan_cfg["enabled"] and bool(scan_cfg["bucket"])
+    s3_client = make_s3_client() if scan_enabled else None
+    failed_versions = {}
+    next_scan_at = 0.0
+    if scan_enabled:
+        LOGGER.info(
+            "S3 원천 자동 스캔 활성화: s3://%s/%s (주기 %d초)",
+            scan_cfg["bucket"], scan_cfg["prefix"], scan_cfg["interval_seconds"],
+        )
+    try:
+        while True:
+            if s3_client is not None and time.monotonic() >= next_scan_at:
+                try:
+                    summary = scan_s3_prefix(
+                        db, s3_client, bucket=scan_cfg["bucket"], prefix=scan_cfg["prefix"],
+                        failed_versions=failed_versions,
+                    )
+                    if summary["changed_profiles"] or summary["unchanged_profiles"] or summary["errors"]:
+                        LOGGER.info(
+                            "S3 스캔 완료: scanned=%d changed=%d unchanged=%d skipped=%d queued=%d errors=%d",
+                            summary["scanned"], summary["changed_profiles"], summary["unchanged_profiles"],
+                            summary["skipped"], summary["queued_jobs"], len(summary["errors"]),
+                        )
+                except Exception:
+                    LOGGER.exception("S3 원천 자동 스캔 실패")
+                next_scan_at = time.monotonic() + scan_cfg["interval_seconds"]
+            if process_next_refresh_job(db):
+                continue
+            if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
+                continue
+            if once:
+                return
+            time.sleep(1)
+    finally:
+        if s3_client is not None:
+            s3_client.close()
+
+
+def run_s3_scan(db, *, once):
+    from app.s3_source import make_s3_client, s3_scan_config, scan_s3_prefix
+
+    cfg = s3_scan_config()
+    if not cfg["bucket"]:
+        raise RuntimeError("S3 스캔 버킷(S3_BUCKET / JEVE_S3_SCAN_BUCKET / JEVE_RAW_BUCKET)이 설정되지 않았습니다.")
+    failed_versions = {}
+    with closing(make_s3_client()) as s3:
+        while True:
+            summary = scan_s3_prefix(
+                db, s3, bucket=cfg["bucket"], prefix=cfg["prefix"], failed_versions=failed_versions,
+            )
+            LOGGER.info(
+                "S3 스캔 완료: scanned=%d changed=%d unchanged=%d skipped=%d queued=%d errors=%d",
+                summary["scanned"], summary["changed_profiles"], summary["unchanged_profiles"],
+                summary["skipped"], summary["queued_jobs"], len(summary["errors"]),
+            )
+            if once:
+                return
+            time.sleep(cfg["interval_seconds"])
 
 
 def run_sqs(db, *, once):
@@ -180,8 +233,9 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Jev 호출 없이 정규화")
     modes.add_argument("--sqs", action="store_true", help="SQS에서 S3 원천 변경을 받아 작업 등록")
+    modes.add_argument("--scan-s3", action="store_true", help="S3 원천 접두사를 직접 스캔해 변경 프로필 접수")
     parser.add_argument("--lang", choices=("en", "ko"), default="en", help="Jev 지시문 언어")
-    parser.add_argument("--once", action="store_true", help="현재 작업을 처리하고 종료 (SQS는 1회 조회)")
+    parser.add_argument("--once", action="store_true", help="현재 작업을 처리하고 종료 (SQS·S3 스캔은 1회 조회)")
     parser.add_argument("--strict-period", action="store_true",
                         help="참여 기간을 품는 계약이 없으면 고객사 전체로 넓히지 않음 (PROJECT_PERIOD_CONFLICT)")
     args = parser.parse_args()
@@ -189,8 +243,8 @@ def main():
     load_env()
     try:
         mode = api_mode(dry_run=args.dry_run)
-        if args.sqs and mode == "demo":
-            raise ValueError("실제 SQS 원천 워커는 JEVE_API_MODE=live에서 실행하세요.")
+        if (args.sqs or args.scan_s3) and mode == "demo":
+            raise ValueError("실제 S3 원천 워커는 JEVE_API_MODE=live에서 실행하세요.")
         db = database_from_env(mode, max_size=2)
     except ValueError as error:
         parser.error(str(error))
@@ -199,6 +253,8 @@ def main():
     try:
         if args.sqs:
             run_sqs(db, once=args.once)
+        elif args.scan_s3:
+            run_s3_scan(db, once=args.once)
         else:
             prompts.set_language(args.lang)
             LOGGER.info("Jev 프롬프트 %s / %s", prompts.field_version(), prompts.client_project_version())

@@ -162,3 +162,17 @@ def list_dictionary_rules(request: Request, kind: str | None = None, status: str
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         })
     return {"rules": result}
+
+
+@router.post("/s3/scan")
+def trigger_s3_scan(request: Request, limit: Optional[int] = Query(default=None, ge=1, le=500)):
+    """설정된 S3 원천 접두사(기본 n_data/n_raw/)를 즉시 스캔해 신규·ETag 변경 프로필을 접수한다."""
+    from contextlib import closing
+
+    from app.s3_source import make_s3_client, s3_scan_config, scan_s3_prefix
+
+    cfg = s3_scan_config()
+    if not cfg["bucket"]:
+        raise HTTPException(503, "S3 스캔 버킷이 설정되지 않았습니다.")
+    with closing(make_s3_client()) as s3:
+        return scan_s3_prefix(request.app.state.db, s3, bucket=cfg["bucket"], prefix=cfg["prefix"], limit=limit)
