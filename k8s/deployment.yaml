@@ -48,10 +48,12 @@ spec:
             periodSeconds: 5
             failureThreshold: 24
           # DB에 못 붙으면 /ready가 503이라 Service에서 빠짐. liveness는 /health(프로세스만)라 DB 장애로 재시작은 안 함
+          # /ready가 API DB 풀(최대 4)을 공유하므로 무거운 조회 중 일시 지연으로 빠지지 않게 failureThreshold 여유 확보
           readinessProbe:
             httpGet: { path: /ready, port: 8000 }
             periodSeconds: 10
-            timeoutSeconds: 3
+            timeoutSeconds: 5
+            failureThreshold: 5
           livenessProbe:
             httpGet: { path: /health, port: 8000 }
             periodSeconds: 20
@@ -84,7 +86,7 @@ spec:
               command:
                 - python
                 - -c
-                - "import os, sys, time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/jeve-worker-heartbeat') < 1800 else 1)"
+                - "import os, sys, time; path = os.getenv('JEVE_WORKER_HEARTBEAT', '/tmp/jeve-worker-heartbeat'); sys.exit(0 if time.time() - os.path.getmtime(path) < 1800 else 1)"
             initialDelaySeconds: 120
             periodSeconds: 60
             timeoutSeconds: 10

@@ -13,7 +13,7 @@ from jev_loop.data import load_env
 from app.rds_resources import load_resources_from_rds
 from app.routers.normalization import router as normalization_router
 from app.routers.reviews import admin_router, router as reviews_router
-from app.workers import database_from_env
+from app.workers import api_mode, database_from_env
 
 LOGGER = logging.getLogger(__name__)
 INTERNAL_TOKEN_HEADER = "X-Internal-Token"
@@ -24,8 +24,8 @@ def create_app(db=None, get_resources=None, internal_token=None):
     """internal_token이 없으면 환경변수 INTERNAL_API_TOKEN(Spring과 같은 값)을 쓴다.
 
     값이 있으면 /health, /ready 말고는 X-Internal-Token이 같아야 받는다. 검토 결정의 actor는 이 토큰을 가진
-    Spring이 로그인한 계정으로 넣은 값만 믿는다. 값이 없으면 JEVE_API_MODE=live(배포)에서는 기동하지 않고,
-    그 밖(로컬 개발, demo)에서는 확인하지 않고 경고만 남긴다.
+    Spring이 로그인한 계정으로 넣은 값만 믿는다. 값이 없으면 live 모드(기본값, JEVE_API_MODE 미지정 포함)에서는
+    기동하지 않고, demo 모드에서만 확인하지 않고 경고만 남긴다.
     """
     @asynccontextmanager
     async def lifespan(application):
@@ -38,14 +38,16 @@ def create_app(db=None, get_resources=None, internal_token=None):
         application.state.get_resources = (
             get_resources if get_resources is not None else (lambda: load_resources_from_rds(database))
         )
-        application.state.internal_token = internal_token or os.getenv("INTERNAL_API_TOKEN", "").strip() or None
+        application.state.internal_token = (
+            (internal_token or "").strip() or os.getenv("INTERNAL_API_TOKEN", "").strip() or None
+        )
         if application.state.internal_token is None:
-            # Secret 키 누락·오타로 검토 결정, 프로필 덮어쓰기 API가 인증 없이 열린 채 배포되지 않게
-            if os.getenv("JEVE_API_MODE", "").strip().lower() == "live":
+            # Secret 키 누락·오타나 JEVE_API_MODE 미지정으로 API가 인증 없이 열린 채 배포되지 않게
+            if api_mode() == "live":
                 if owned_db:
                     database.close()
                 raise RuntimeError("live 모드에서는 INTERNAL_API_TOKEN이 필요합니다.")
-            LOGGER.warning("INTERNAL_API_TOKEN이 없어 내부 토큰 확인 없이 받음 (로컬 개발용)")
+            LOGGER.warning("INTERNAL_API_TOKEN이 없어 내부 토큰 확인 없이 받음 (demo 모드)")
         try:
             yield
         finally:

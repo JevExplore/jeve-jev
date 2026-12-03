@@ -93,6 +93,9 @@ class S3ScanFlow(unittest.TestCase):
         cls.db.close()
 
     def setUp(self):
+        env_patch = patch.dict(os.environ, {"JEVE_API_MODE": "demo", "INTERNAL_API_TOKEN": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM final.person_tech WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
             _reset_test_state(conn)

@@ -158,6 +158,9 @@ class FastApiFlow(unittest.TestCase):
         cls.db.close()
 
     def setUp(self):
+        env_patch = patch.dict(os.environ, {"JEVE_API_MODE": "demo", "INTERNAL_API_TOKEN": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         with self.db.transaction() as conn:
             _reset_test_state(conn)
         client = TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES))

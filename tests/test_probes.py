@@ -49,6 +49,13 @@ class ProbeTest(unittest.TestCase):
                 with TestClient(create_app(db=FakeDb(), get_resources=lambda: {})):
                     pass
 
+    def test_unset_mode_defaults_to_live_and_refuses_without_token(self):
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": ""}):
+            os.environ.pop("JEVE_API_MODE", None)
+            with self.assertRaises(RuntimeError):
+                with TestClient(create_app(db=FakeDb(), get_resources=lambda: {})):
+                    pass
+
     def test_live_mode_starts_with_internal_token(self):
         with patch.dict(os.environ, {"JEVE_API_MODE": "live", "INTERNAL_API_TOKEN": "secret"}):
             with TestClient(create_app(db=FakeDb(), get_resources=lambda: {})) as client:
