@@ -1,5 +1,5 @@
 -- CI 및 로컬 PostgreSQL 통합 테스트용 공용 RDS 스키마 (jeve-server Flyway V1~V8 동기화)
--- 원본: JevExplore/jeve-server src/main/resources/db/migration/V1..V8
+-- 원본: JevExplore/jeve-server@b9e13df, src/main/resources/db/migration/V1~V8
 
 CREATE SCHEMA IF NOT EXISTS identity;
 

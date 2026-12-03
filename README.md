@@ -61,7 +61,7 @@ export JEVE_API_MODE=demo
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-다른 터미널에서도 같은 가상환경과 환경변수를 설정하고 `python -m app.workers`를 실행한다. 데모 모드에서는 Jev 질문에 판단 불가를 반환하므로 사전, RDB, 검토 흐름을 확인할 수 있다. 실제 Jev로 판정할 때는 양쪽을 `JEVE_API_MODE=live`로 실행하고 `INTERNAL_API_TOKEN`과 워커용 Jev 키를 설정한다. 워커의 기본 프롬프트는 브랜치 2와 같은 `v2.2-en / cp4`다. 이전 한국어 판을 비교할 때는 워커에 `--lang ko`를 준다. DB 연결은 `JEVE_DATABASE_URL`, `DATABASE_URL`, 또는 `SPRING_DATASOURCE_URL`(`jdbc:` 자동 제거) + `PGUSER`/`PGPASSWORD`/`PGSSLMODE`로 지정하며, 로컬 개발 기본값은 `postgresql://jeve:jeve@127.0.0.1:5432/jeve`다(`live` 모드에서는 DB 환경변수나 `INTERNAL_API_TOKEN`이 없으면 즉시 기동에 실패한다).
+다른 터미널에서도 같은 가상환경과 환경변수를 설정하고 `python -m app.workers`를 실행한다. 데모 모드에서는 Jev 질문에 판단 불가를 반환하므로 사전, RDB, 검토 흐름을 확인할 수 있다. 실제 Jev로 판정할 때는 API와 워커를 `JEVE_API_MODE=live`로 실행한다. API에는 Spring과 같은 `INTERNAL_API_TOKEN`을 설정하고, 워커에는 Jev 키를 설정한다. 워커의 기본 프롬프트는 브랜치 2와 같은 `v2.2-en / cp4`다. 이전 한국어 판을 비교할 때는 워커에 `--lang ko`를 준다. DB 연결은 `JEVE_DATABASE_URL`, `DATABASE_URL`, 또는 `SPRING_DATASOURCE_URL`(`jdbc:` 자동 제거) + `PGUSER`/`PGPASSWORD`/`PGSSLMODE`로 지정하며, 로컬 개발 기본값은 `postgresql://jeve:jeve@127.0.0.1:5432/jeve`다(`live` 모드에서는 DB 환경변수가 없으면 즉시 실패하며, API 서버는 `INTERNAL_API_TOKEN`도 필수다).
 
 ```bash
 curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
@@ -83,9 +83,9 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409`. **승인 + 사전 추가**는 `register_alias: true`(걸린 표기가 여럿이면 `aliases: [{text, item_id}]`) |
 | `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`). `include_base=true`면 시작 사전 표기도 출처 `baseline`으로 같이 |
 | `GET /dashboard/summary` | 관리자 홈 요약: 행 수(전체, 처리 중, 자동 확정, 검토 완료, 검토 대기), 갈래별 대기, 확신도 구간(high 0.7 이상, medium 0.5~0.7, low), 가장 오래 기다린 일수, 최근 7일 승인 수(KST), 반복해서 걸린 표기 상위 `top`개 |
-| `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`). `source`·`actor`·`from`·`to` 필터 지원. 다음 페이지는 응답 `next_before`를 `before`로 |
+| `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`). `source`·`action`·`actor`(복수 지정 시 OR), `since`(시간대 생략 시 KST), `q`·`q_actor` 필터 지원. 다음 페이지는 응답 `next_before`를 `before`로 |
 | `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
-| `GET /normalization/outbox/batches?after=0` | 구 호환용 GraphDB 전달 배치 조회(`jev_api.outbox`). 정식 소비자는 공용 RDS의 `ops.outbox`를 직접 읽음 |
+| `GET /normalization/outbox/batches?after=0` | 기존 소비자 호환용 배치 조회(`jev_api.outbox`). 공용 RDS의 GraphDB 전달 대기열은 `ops.outbox`다. |
 | `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
 
 ### 2022년 경계로 증분 적재를 검증할 때
@@ -110,18 +110,37 @@ SKALA 클러스터 제약으로 SQS를 쓰지 않고, 워커(`jeve-jev-worker`)�
 
 - **S3 주기 스캔 (`#63`, `#65`)**: `JEVE_S3_SCAN_ENABLED=true`, `JEVE_S3_SCAN_PREFIX=n_data/n_raw/`, `JEVE_S3_SCAN_INTERVAL_SECONDS=30`. 각 파일의 ETag를 `jev_api.profiles.source_version`과 비교해 신규·변경 파일만 접수하며, 5MB 초과 파일은 건너뛴다. 즉시 실행이 필요하면 `POST /normalization/s3/scan`을 호출한다.
 - **기준일 고정 (`#65`)**: API·워커 모두 `JEVE_AS_OF=20261201`로 고정해 참여 중/예정 종료 판정 기준을 데이터 기준일과 일치시킨다.
-- **내부 호출 토큰 (`#67`)**: `JEVE_API_MODE=live`(기본값)에서는 `INTERNAL_API_TOKEN`이 비어 있으면 기동을 거부한다(fail-fast). `/health`·`/ready` 외 모든 엔드포인트는 `X-Internal-Token`이 일치해야 하며, 다르면 `401`이다. 로컬 `demo` 모드에서만 토큰 없이 실행할 수 있다.
+- **내부 호출 토큰 (`#67`)**: API 서버(`app/main.py`)는 `JEVE_API_MODE=live`(기본값)에서 `INTERNAL_API_TOKEN`이 비어 있으면 기동을 거부한다(fail-fast). `/health`·`/ready` 외 모든 엔드포인트는 `X-Internal-Token`이 일치해야 하며, 다르면 `401`이다. 로컬 `demo` 모드에서만 토큰 없이 실행할 수 있다(워커는 토큰 대신 Jev 키를 사용한다).
 - **공용 RDS 동기화 (`#56`, `#59`, `#61`)**: `JEVE_SYNC_FINAL_RDS=true` 상태로 운영한다. 세 갈래가 확정되면 `final.participation`, `final.participation_segment`, `final.person_tech`(`HAS_SKILL` 숙련도)를 재계산하고 `ops.outbox`에 `UPSERT`/`DELETE` 이벤트를 같은 트랜잭션으로 적재한다. `jev_api.outbox`(`/normalization/outbox*`)는 구 호환용이며, `jeve-graphdb#31` 소비자가 `ops.outbox`로 전환된 뒤 제거한다.
 - **보안·상태 점검 (`#67`, `#68`)**: API·워커 모두 non-root UID `10001`(`HOME=/tmp`)과 k8s `securityContext`(`runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`)로 실행한다. 워커는 매 루프 `/tmp/jeve-worker-heartbeat`를 갱신해 `livenessProbe`로 멈춤을 감지한다.
 
 ### 테스트 및 PR CI
 
-PR마다 `.github/workflows/ci.yml`이 격리된 PostgreSQL 18 서비스 컨테이너에 `tests/schema/rds_test_schema.sql`을 적용하고 전체 단위·통합 테스트를 실행한다. 로컬에서 실행할 때도 동일하게 돌릴 수 있다.
+PR마다 `.github/workflows/ci.yml`이 격리된 PostgreSQL 18 서비스 컨테이너에 `tests/schema/rds_test_schema.sql`을 적용하고 전체 단위·통합 테스트를 실행한다.
+
+> **주의**: PostgreSQL 통합 테스트는 `jev_api.*` 테이블을 `TRUNCATE`하고 `dictionary.rule_version`에서 `baseline`이 아닌 규칙을 삭제한다. 공용·개발 DB 보호를 위해 호스트가 `localhost`/`127.0.0.1`이 아니면 기본적으로 통합 테스트를 건너뛰며(`JEVE_TEST_ALLOW_DB=1` 필요), 로컬 실행 시에도 반드시 아래와 같이 **테스트 전용 일회용 컨테이너**를 사용한다.
 
 ```bash
 python -m pip install -r requirements-api.txt 'httpx>=0.27,<1'
-psql "$JEVE_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
-python -m unittest discover -s tests -v
+(
+  set -e
+  test_pg=$(docker run --rm -d -p 127.0.0.1::5432 \
+    -e POSTGRES_USER=jeve -e POSTGRES_PASSWORD=jeve \
+    -e POSTGRES_DB=jeve postgres:18)
+  trap 'docker stop "$test_pg" >/dev/null' EXIT
+
+  export JEVE_DATABASE_URL="postgresql://jeve:jeve@$(docker port "$test_pg" 5432/tcp)/jeve?sslmode=disable"
+  export JEVE_AS_OF=20261201
+
+  for _ in $(seq 1 30); do
+    docker exec "$test_pg" pg_isready -h 127.0.0.1 -U jeve -d jeve >/dev/null && break
+    sleep 1
+  done
+
+  psql -X "$JEVE_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
+  python -c 'from tests.test_fastapi_flow import PG_READY; assert PG_READY'
+  python -m unittest discover -s tests -v
+)
 ```
 
 ## 데이터

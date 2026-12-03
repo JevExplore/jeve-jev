@@ -27,7 +27,13 @@ else:
 def _pg_available():
     if not TestClient:
         return False
-    db = Database(dsn_from_env(), min_size=1, max_size=2)
+    dsn = dsn_from_env()
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(dsn).hostname or "").lower()
+    if host not in ("localhost", "127.0.0.1", "::1") and os.environ.get("JEVE_TEST_ALLOW_DB") != "1":
+        return False
+    db = Database(dsn, min_size=1, max_size=2)
     try:
         with db.transaction(write=False) as conn:
             conn.execute("SELECT 1").fetchone()

@@ -3,13 +3,6 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'app/**'
-      - 'jev_loop/**'
-      - 'normalizer/**'
-      - 'tests/**'
-      - 'requirements-api.txt'
-      - '.github/workflows/ci.yml'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -31,7 +24,7 @@ jobs:
           POSTGRES_PASSWORD: jeve
         ports: ['5432:5432']
         options: >-
-          --health-cmd "pg_isready -U jeve -d jeve"
+          --health-cmd "pg_isready -h 127.0.0.1 -U jeve -d jeve"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       JEVE_DATABASE_URL: postgresql://jeve:jeve@127.0.0.1:5432/jeve
