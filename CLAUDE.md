@@ -14,7 +14,7 @@ JevE 과제 6의 **정규화 파이프라인** 저장소 (`JevExplore/jeve-jev`)
 - 규칙은 `master/`와 팀 공통 별칭 사전 `dictionary/`만 쓴다. 정답을 보고 만든 사전(팀 규칙 문서에서 뽑은 역할명 사전 등)은 정답 누설이라 쓰지 않는다
 - 자동 확정은 선택한 보기의 확률 0.85 이상만 (0.7~0.85 재검토, 0.7 미만 사람 확인)
 - 정답 파일 형식은 바꾸지 않는다. 파이프라인 출력은 정답 형식에 칸을 더하기만 한다
-- 기존 `jev_loop/`와 `normalizer/`는 Python 표준 라이브러리만 쓴다. 웹 백엔드 `app/`의 의존성은 `requirements-api.txt`에 따로 둔다.
+- 기존 `jev_loop/`와 `normalizer/`는 Python 표준 라이브러리만 쓴다. 웹 백엔드 `app/`의 의존성은 범위를 `requirements-api.in`에 적고, 설치·배포는 고정 버전인 `requirements-api.txt`로 한다. 의존성을 바꾸면 `.in`을 고치고 `requirements-api.txt` 맨 위 명령으로 다시 만든다.
 - 데이터(raw, master, 정답), `.env`, `output/`, `cache/`, `docs/`는 커밋하지 않는다. 예시 데이터와 멘토링 자료는 외부 공유 금지
 - **[확정]** 은 팀이 정한 것, **[제안]** 은 합의 전이다. 제안을 확정처럼 쓰지 않는다
 - 모든 작업 브랜치와 PR의 기본 대상 브랜치는 `main`이다(`main` 머지 시 `.github/workflows/deploy.yml`이 dev EKS에 배포한다)

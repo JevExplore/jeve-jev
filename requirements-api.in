@@ -1,3 +1,5 @@
+# 버전 범위만 적는 파일. 실제 설치는 고정 버전인 requirements-api.txt (만드는 명령은 그 파일 맨 위)
+
 fastapi>=0.115,<1
 pydantic>=2.7,<3
 uvicorn>=0.32,<1
