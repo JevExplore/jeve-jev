@@ -40,6 +40,13 @@ spec:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
             - secretRef: { name: rds-credentials }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           resources:
             requests: { cpu: 150m, memory: 256Mi }
             limits:   { cpu: 500m, memory: 512Mi }
@@ -76,6 +83,13 @@ spec:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }
             - secretRef: { name: rds-credentials }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           resources:
             requests: { cpu: 150m, memory: 256Mi }
             limits:   { cpu: 500m, memory: 512Mi }
