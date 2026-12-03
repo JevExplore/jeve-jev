@@ -1,5 +1,6 @@
 """ops.refresh_job(RULE_CHANGE) 소비 및 재판정 워커 통합 테스트 (#60)."""
 
+import os
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -70,6 +71,9 @@ class RefreshJobFlow(unittest.TestCase):
         cls.db.close()
 
     def setUp(self):
+        env_patch = patch.dict(os.environ, {"JEVE_API_MODE": "demo", "INTERNAL_API_TOKEN": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self._created_rule_ids = []
         self._created_job_ids = []
         with self.db.transaction() as conn:

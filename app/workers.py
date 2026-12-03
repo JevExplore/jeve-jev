@@ -146,9 +146,22 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
     return True
 
 
+HEARTBEAT_PATH = os.getenv("JEVE_WORKER_HEARTBEAT", "/tmp/jeve-worker-heartbeat")
+
+
+def touch_heartbeat(path=None):
+    """루프가 돌 때마다 파일 시각을 갱신. k8s livenessProbe가 이 시각이 오래되면 컨테이너를 재시작함"""
+    try:
+        with open(path or HEARTBEAT_PATH, "a"):
+            os.utime(path or HEARTBEAT_PATH, None)
+    except OSError:
+        LOGGER.warning("워커 heartbeat 파일 갱신 실패", exc_info=False)
+
+
 def run_normalizer(db, *, dry_run, once, strict_period=False):
     from app.s3_source import make_s3_client, s3_scan_config, scan_s3_prefix
 
+    touch_heartbeat()
     as_of = as_of_date()
     resources = load_resources_from_rds(db)
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
@@ -164,6 +177,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
         )
     try:
         while True:
+            touch_heartbeat()
             if s3_client is not None and time.monotonic() >= next_scan_at:
                 try:
                     summary = scan_s3_prefix(

@@ -71,24 +71,32 @@ def parse_cursor(cursor):
     return snapshot, after
 
 
-def list_reviews(db, person_id, status, limit, offset, cursor=None):
-    """카드 목록, 다음 커서, 조건(status·person_id) 기준 현재 전체 건수를 반환한다 (#37, #49)."""
+def list_reviews(db, person_id, status, limit, offset, cursor=None, *, branches=None, confidences=None):
+    """카드 목록, 다음 커서, 조건 기준 현재 전체 건수를 반환한다 (#37, #49).
+
+    branches(갈래)는 SQL에서, confidences(확신도 구간 high/medium/low)는 카드 결과로 나눠야 해서 받아 온 뒤 거름
+    """
+    if confidences:
+        return _list_reviews_by_confidence(db, person_id, status, limit, offset, cursor, branches, set(confidences))
+    branch_filter = list(branches) if branches else None
     with db.transaction(write=False) as connection:
         total_count = connection.execute(
             """SELECT COUNT(*) AS cnt
                FROM jev_api.review_tasks AS tasks
                JOIN jev_api.source_rows AS source USING (row_id, revision)
                JOIN jev_api.row_results AS results USING (row_id, revision)
-               WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)""",
-            (status, person_id, person_id),
+               WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)
+                 AND (CAST(%s AS text[]) IS NULL OR tasks.branch = ANY(%s))""",
+            (status, person_id, person_id, branch_filter, branch_filter),
         ).fetchone()["cnt"]
         if offset:
             records = connection.execute(
                 REVIEW_QUERY + """
                 WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)
+                 AND (CAST(%s AS text[]) IS NULL OR tasks.branch = ANY(%s))
                 ORDER BY tasks.task_id LIMIT %s OFFSET %s
                 """,
-                (status, person_id, person_id, limit, offset),
+                (status, person_id, person_id, branch_filter, branch_filter, limit, offset),
             ).fetchall()
             return [review_response(record) for record in records], None, total_count
         if cursor is None:
@@ -101,13 +109,43 @@ def list_reviews(db, person_id, status, limit, offset, cursor=None):
         records = connection.execute(
             REVIEW_QUERY + """
             WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)
+                 AND (CAST(%s AS text[]) IS NULL OR tasks.branch = ANY(%s))
               AND tasks.task_id > %s AND tasks.task_id <= %s
             ORDER BY tasks.task_id LIMIT %s
             """,
-            (status, person_id, person_id, after, snapshot, limit + 1),
+            (status, person_id, person_id, branch_filter, branch_filter, after, snapshot, limit + 1),
         ).fetchall()
     page = [review_response(record) for record in records[:limit]]
     next_cursor = f"{snapshot}.{page[-1]['task_id']}" if len(records) > limit else None
+    return page, next_cursor, total_count
+
+
+def _list_reviews_by_confidence(db, person_id, status, limit, offset, cursor, branches, confidences):
+    branch_filter = list(branches) if branches else None
+    with db.transaction(write=False) as connection:
+        if cursor is None:
+            snapshot = connection.execute(
+                "SELECT COALESCE(MAX(task_id), 0) AS max_id FROM jev_api.review_tasks"
+            ).fetchone()["max_id"]
+            after = 0
+        else:
+            snapshot, after = parse_cursor(cursor)
+        records = connection.execute(
+            REVIEW_QUERY + """
+            WHERE tasks.status = %s AND (CAST(%s AS text) IS NULL OR source.person_id = %s)
+              AND (CAST(%s AS text[]) IS NULL OR tasks.branch = ANY(%s))
+            ORDER BY tasks.task_id
+            """,
+            (status, person_id, person_id, branch_filter, branch_filter),
+        ).fetchall()
+    matched = [record for record in records
+               if confidence_band(decode(record["result"])["branches"][record["branch"]]) in confidences]
+    total_count = len(matched)
+    if offset:
+        return [review_response(record) for record in matched[offset:offset + limit]], None, total_count
+    window = [record for record in matched if after < record["task_id"] <= snapshot][:limit + 1]
+    page = [review_response(record) for record in window[:limit]]
+    next_cursor = f"{snapshot}.{page[-1]['task_id']}" if len(window) > limit else None
     return page, next_cursor, total_count
 
 
@@ -406,8 +444,34 @@ def _names(resources, branch, codes):
     return [{"id": code, "name": names.get(code)} for code in codes]
 
 
-def list_changes(db, get_resources, limit=50, before=None):
-    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록·비활성화·막음(dictionary). 최신 순, before 커서로 이어 읽음."""
+CHANGE_SOURCES = ("review", "auto", "dictionary")
+KST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def _parse_at(value):
+    if not value:
+        return None
+    parsed = datetime.datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=KST)
+
+
+def _matches_query(event, query, query_actors):
+    """검색어: 표기, 결과 코드·이름, 처리자, 사람 ID (대소문자 무시). 처리자 이름은 server가 찾은 ID(query_actors)로"""
+    if event["actor"] is not None and event["actor"] in query_actors:
+        return True
+    texts = [event["target"], event["actor"], event["person_id"]]
+    for result in event["results"]:
+        texts += [result["id"], result["name"]]
+    return any(query in text.casefold() for text in texts if text)
+
+
+def list_changes(db, get_resources, limit=50, before=None, *, sources=None, actions=None, actors=None,
+                 since=None, query=None, query_actors=None):
+    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록·비활성화·막음(dictionary). 최신 순, before 커서로 이어 읽음.
+
+    조건(출처, 처리 유형, 처리자, 시작 시각, 검색어)을 먼저 걸고 그 결과 기준으로 next_before를 줌.
+    counts는 출처 조건만 빼고 나머지 조건을 건 출처별 건수 (화면 탭 옆 숫자)
+    """
     resources = get_resources()
     events = []
     with db.transaction(write=False) as connection:
@@ -476,9 +540,25 @@ def list_changes(db, get_resources, limit=50, before=None):
                            "person_id": None, "note": rule["block_reason"]})
     for event in events:
         event["cursor"] = f"{event['at']}|{event['id']}"
+    if actions:
+        events = [event for event in events if event["action"] in set(actions)]
+    if actors:
+        events = [event for event in events if event["actor"] in set(actors)]
+    if since is not None:
+        since = since if since.tzinfo else since.replace(tzinfo=KST)
+        events = [event for event in events if event["at"] and _parse_at(event["at"]) >= since]
+    if query and query.strip():
+        needle, extra = query.strip().casefold(), set(query_actors or ())
+        events = [event for event in events if _matches_query(event, needle, extra)]
+    counts = dict.fromkeys(CHANGE_SOURCES, 0)
+    for event in events:
+        counts[event["source"]] += 1
+    counts["all"] = len(events)
+    if sources:
+        events = [event for event in events if event["source"] in set(sources)]
     events.sort(key=lambda event: (event["at"] or "", event["id"]), reverse=True)
     if before:
         at, _, ident = before.partition("|")
         events = [event for event in events if (event["at"] or "", event["id"]) < (at, ident)]
     page = events[:limit]
-    return {"changes": page, "next_before": page[-1]["cursor"] if len(events) > limit else None}
+    return {"changes": page, "next_before": page[-1]["cursor"] if len(events) > limit else None, "counts": counts}

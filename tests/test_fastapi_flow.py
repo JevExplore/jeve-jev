@@ -158,6 +158,9 @@ class FastApiFlow(unittest.TestCase):
         cls.db.close()
 
     def setUp(self):
+        env_patch = patch.dict(os.environ, {"JEVE_API_MODE": "demo", "INTERNAL_API_TOKEN": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         with self.db.transaction() as conn:
             _reset_test_state(conn)
         client = TestClient(create_app(db=self.db, get_resources=lambda: RESOURCES))
@@ -582,6 +585,79 @@ class FastApiFlow(unittest.TestCase):
         first = self.client.get("/changes", params={"limit": 1}).json()
         rest = self.client.get("/changes", params={"limit": 50, "before": first["next_before"]}).json()["changes"]
         self.assertEqual(len(first["changes"]) + len(rest), len(changes))
+
+    def test_changes_filters_apply_before_cursor_and_counts(self):
+        self.submit(FIRST_ROW, dict(SECOND_ROW, role="영문 약칭 확인"))
+        self.process()
+        self.process()
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"], register_alias=True).status_code, 200)
+        everything = self.client.get("/changes", params={"limit": 200}).json()
+        counts = everything["counts"]
+        self.assertEqual(counts["all"], len(everything["changes"]))
+        self.assertEqual(counts["all"], counts["review"] + counts["auto"] + counts["dictionary"])
+
+        # 출처 조건을 먼저 걸고 그 결과 기준으로 커서. 한 건씩 넘겨도 다른 출처가 섞이지 않음
+        reviewed, cursor = [], None
+        while True:
+            params = {"limit": 1, "source": "review", **({"before": cursor} if cursor else {})}
+            page = self.client.get("/changes", params=params).json()
+            reviewed += page["changes"]
+            self.assertEqual(page["counts"], counts)   # counts는 출처 조건과 상관없음
+            cursor = page["next_before"]
+            if not cursor:
+                break
+        self.assertEqual(len(reviewed), counts["review"])
+        self.assertTrue(reviewed and all(c["source"] == "review" for c in reviewed))
+
+        two = self.client.get("/changes", params=[("source", "review"), ("source", "dictionary"), ("limit", 200)]).json()
+        self.assertEqual(len(two["changes"]), counts["review"] + counts["dictionary"])
+
+        by_action = self.client.get("/changes", params={"action": "auto_confirm", "limit": 200}).json()
+        self.assertTrue(by_action["changes"] and all(c["action"] == "auto_confirm" for c in by_action["changes"]))
+        self.assertEqual(by_action["counts"]["review"], 0)
+
+        by_actor = self.client.get("/changes", params={"actor": "reviewer", "limit": 200}).json()["changes"]
+        self.assertTrue(by_actor and all(c["actor"] == "reviewer" for c in by_actor))
+
+        # 검색어: 결과 이름(개발자), 표기, 대소문자 무시. 처리자 이름은 server가 찾은 ID(q_actor)로
+        by_name = self.client.get("/changes", params={"q": "개발자", "limit": 200}).json()["changes"]
+        self.assertTrue(by_name and all(any(r["name"] == "개발자" for r in c["results"]) for c in by_name))
+        self.assertEqual(self.client.get("/changes", params={"q": "REVIEWER"}).json()["counts"]["review"], counts["review"])
+        self.assertEqual(self.client.get("/changes", params={"q": "없는검색어"}).json()["counts"]["all"], 0)
+        via_actor = self.client.get("/changes", params={"q": "김검토", "q_actor": "reviewer"}).json()
+        self.assertEqual(via_actor["counts"]["review"], counts["review"])
+
+        future = self.client.get("/changes", params={"since": "2999-01-01T00:00:00+09:00"}).json()
+        self.assertEqual((future["changes"], future["next_before"], future["counts"]["all"]), ([], None, 0))
+        past = self.client.get("/changes", params={"since": "2000-01-01T00:00:00"}).json()   # 시간대 없으면 KST
+        self.assertEqual(past["counts"], counts)
+        self.assertEqual(self.client.get("/changes", params={"source": "master"}).status_code, 422)
+
+    def test_reviews_filter_by_branch_and_confidence(self):
+        rows = [dict(FIRST_ROW, row_id=f"V9999-00{n}", role="영문 약칭 확인",
+                     period=f"2024{n:02d}01 - 2024{n:02d}20") for n in (1, 2)]
+        self.submit(*rows)
+        for _ in rows:
+            self.process()
+        cards = self.client.get("/reviews").json()
+        self.assertEqual({c["branch"] for c in cards}, {"role"})
+        self.assertEqual(self.client.get("/reviews", params={"branch": "tech"}).headers["X-Total-Count"], "0")
+        self.assertEqual(self.client.get("/reviews", params=[("branch", "tech"), ("branch", "role")])
+                         .headers["X-Total-Count"], str(len(cards)))
+
+        bands = {band: self.client.get("/reviews", params={"confidence": band}) for band in ("high", "medium", "low")}
+        self.assertEqual(sum(int(r.headers["X-Total-Count"]) for r in bands.values()), len(cards))
+        band, response = next((b, r) for b, r in bands.items() if r.json())
+        first = self.client.get("/reviews", params={"confidence": band, "limit": 1})
+        self.assertEqual(first.headers["X-Total-Count"], response.headers["X-Total-Count"])
+        if int(response.headers["X-Total-Count"]) > 1:
+            second = self.client.get("/reviews", params={"confidence": band, "limit": 1,
+                                                          "cursor": first.headers["X-Next-Cursor"]})
+            self.assertNotEqual(first.json()[0]["task_id"], second.json()[0]["task_id"])
+        by_offset = self.client.get("/reviews", params={"confidence": band, "branch": "role", "offset": 1})
+        self.assertEqual(len(by_offset.json()), int(response.headers["X-Total-Count"]) - 1)
+        self.assertEqual(self.client.get("/reviews", params={"confidence": "unknown"}).status_code, 422)
 
     def test_dictionary_listing_can_include_starting_dictionary(self):
         only_runtime = self.client.get("/normalization/dictionary").json()["rules"]
