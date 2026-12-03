@@ -1,6 +1,21 @@
 -- CI 및 로컬 PostgreSQL 통합 테스트용 공용 RDS 스키마 (jeve-server Flyway V1~V8 동기화)
 -- 원본: JevExplore/jeve-server@b9e13df, src/main/resources/db/migration/V1~V8
 
+DO $$
+BEGIN
+    IF current_database() <> 'jeve_test' OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace
+        WHERE nspname IN (
+            'auth', 'search', 'master', 'dictionary', 'source', 'identity',
+            'work', 'final', 'ops', 'jev_api', 'jeve_test'
+        )
+    ) THEN
+        RAISE EXCEPTION '비어 있는 테스트 전용 DB(jeve_test)가 필요합니다. (현재 DB: %)', current_database();
+    END IF;
+END;
+$$;
+
 CREATE SCHEMA IF NOT EXISTS identity;
 
 

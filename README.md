@@ -118,7 +118,7 @@ SKALA 클러스터 제약으로 SQS를 쓰지 않고, 워커(`jeve-jev-worker`)�
 
 PR마다 `.github/workflows/ci.yml`이 격리된 PostgreSQL 18 서비스 컨테이너에 `tests/schema/rds_test_schema.sql`을 적용하고 전체 단위·통합 테스트를 실행한다.
 
-> **주의**: PostgreSQL 통합 테스트는 `jev_api.*` 테이블을 `TRUNCATE`하고 `dictionary.rule_version`에서 `baseline`이 아닌 규칙을 삭제한다. 공용·개발 DB나 기존 로컬 DB의 오삭제를 막기 위해 통합 테스트는 `JEVE_TEST_DATABASE_URL`이 지정되고 `tests/schema/rds_test_schema.sql`이 생성하는 표식 테이블(`jeve_test.fixture_ready`)이 있는 DB에서만 실행된다. 로컬 실행 시에는 아래와 같이 **테스트 전용 일회용 컨테이너**를 사용한다.
+> **주의**: PostgreSQL 통합 테스트는 `jev_api.*` 테이블을 `TRUNCATE`하고 `dictionary.rule_version`에서 `baseline`이 아닌 규칙을 삭제한다. 공용·개발 DB나 기존 로컬 DB의 오삭제를 막기 위해 `tests/schema/rds_test_schema.sql`은 **비어 있는 `jeve_test` DB**에서만 단일 트랜잭션으로 적용되며, 통합 테스트 역시 `JEVE_TEST_DATABASE_URL`이 `jeve_test` DB와 표식 테이블(`jeve_test.fixture_ready`)을 가리킬 때만 실행된다. 로컬 실행 시에는 아래와 같이 **테스트 전용 일회용 컨테이너**를 사용한다.
 
 ```bash
 python -m pip install -r requirements-api.txt 'httpx>=0.27,<1'
@@ -126,20 +126,29 @@ python -m pip install -r requirements-api.txt 'httpx>=0.27,<1'
   set -e
   test_pg=$(docker run --rm -d -p 127.0.0.1::5432 \
     -e POSTGRES_USER=jeve -e POSTGRES_PASSWORD=jeve \
-    -e POSTGRES_DB=jeve postgres:18)
+    -e POSTGRES_DB=jeve_test postgres:18)
   trap 'docker stop "$test_pg" >/dev/null' EXIT
 
-  export JEVE_TEST_DATABASE_URL="postgresql://jeve:jeve@$(docker port "$test_pg" 5432/tcp)/jeve?sslmode=disable"
+  export JEVE_TEST_DATABASE_URL="postgresql://jeve:jeve@$(docker port "$test_pg" 5432/tcp)/jeve_test?sslmode=disable"
   export JEVE_AS_OF=20261201
 
   for _ in $(seq 1 30); do
-    docker exec "$test_pg" pg_isready -h 127.0.0.1 -U jeve -d jeve >/dev/null && break
+    docker exec "$test_pg" pg_isready -h 127.0.0.1 -U jeve -d jeve_test >/dev/null && break
     sleep 1
   done
 
-  psql -X "$JEVE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
-  python -c 'from tests.test_fastapi_flow import PG_READY; assert PG_READY'
-  python -m unittest discover -s tests -v
+  psql -X --single-transaction "$JEVE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
+  python - <<'PY'
+import unittest
+from tests.test_fastapi_flow import PG_READY
+
+if not PG_READY:
+    raise SystemExit("PostgreSQL 통합 테스트 준비 실패")
+
+suite = unittest.defaultTestLoader.discover("tests", top_level_dir=".")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+raise SystemExit(0 if result.wasSuccessful() else 1)
+PY
 )
 ```
 

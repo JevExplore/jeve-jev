@@ -19,15 +19,15 @@ jobs:
       postgres:
         image: postgres:18
         env:
-          POSTGRES_DB: jeve
+          POSTGRES_DB: jeve_test
           POSTGRES_USER: jeve
           POSTGRES_PASSWORD: jeve
         ports: ['5432:5432']
         options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U jeve -d jeve"
+          --health-cmd "pg_isready -h 127.0.0.1 -U jeve -d jeve_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      JEVE_TEST_DATABASE_URL: postgresql://jeve:jeve@127.0.0.1:5432/jeve
+      JEVE_TEST_DATABASE_URL: postgresql://jeve:jeve@127.0.0.1:5432/jeve_test
       JEVE_AS_OF: '20261201'
     steps:
       - uses: actions/checkout@v4
@@ -50,9 +50,18 @@ jobs:
           PGPASSWORD: jeve
         run: |
           command -v psql >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
-          psql -h 127.0.0.1 -p 5432 -U jeve -d jeve -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
+          psql -X --single-transaction -h 127.0.0.1 -p 5432 -U jeve -d jeve_test -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
 
       - name: 전체 단위·통합 테스트 실행
         run: |
-          python -c "from tests.test_fastapi_flow import PG_READY; assert PG_READY, 'PostgreSQL 통합 테스트 준비 실패'"
-          python -m unittest discover -s tests -v
+          python - <<'PY'
+          import unittest
+          from tests.test_fastapi_flow import PG_READY
+
+          if not PG_READY:
+              raise SystemExit("PostgreSQL 통합 테스트 준비 실패")
+
+          suite = unittest.defaultTestLoader.discover("tests", top_level_dir=".")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(0 if result.wasSuccessful() else 1)
+          PY

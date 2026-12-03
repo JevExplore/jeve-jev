@@ -34,7 +34,8 @@ def _pg_available():
     try:
         with db.transaction(write=False) as conn:
             row = conn.execute(
-                "SELECT to_regclass('jeve_test.fixture_ready') IS NOT NULL AS ready"
+                """SELECT current_database() = 'jeve_test'
+                          AND to_regclass('jeve_test.fixture_ready') IS NOT NULL AS ready"""
             ).fetchone()
             return bool(row and row["ready"])
     except Exception:
