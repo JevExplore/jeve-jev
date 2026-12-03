@@ -1259,3 +1259,7 @@ COMMENT ON COLUMN final.participation.duration_months IS
     '개월 수. 날짜가 있으면 트리거가 계산(다 채운 개월 + 15일 이상 남으면 올림, 최소 1, 참여 중이면 오늘까지). 날짜 없으면 원천의 N개월';
 COMMENT ON COLUMN final.participation_segment.duration_months IS
     '개월 수. 날짜가 있으면 트리거가 계산(다 채운 개월 + 15일 이상 남으면 올림, 최소 1, 참여 중이면 오늘까지). 날짜 없으면 원천의 N개월';
+
+-- 테스트 전용 DB 판별 표식 (공용·개발·로컬 일반 DB 오삭제 방지)
+CREATE SCHEMA IF NOT EXISTS jeve_test;
+CREATE TABLE IF NOT EXISTS jeve_test.fixture_ready (id integer PRIMARY KEY);

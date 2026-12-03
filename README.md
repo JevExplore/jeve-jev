@@ -108,7 +108,7 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
 
 SKALA 클러스터 제약으로 SQS를 쓰지 않고, 워커(`jeve-jev-worker`)가 S3 원천 접두사를 주기 스캔하는 방식으로 운영한다(`k8s/deployment.yaml`).
 
-- **S3 주기 스캔 (`#63`, `#65`)**: `JEVE_S3_SCAN_ENABLED=true`, `JEVE_S3_SCAN_PREFIX=n_data/n_raw/`, `JEVE_S3_SCAN_INTERVAL_SECONDS=30`. 각 파일의 ETag를 `jev_api.profiles.source_version`과 비교해 신규·변경 파일만 접수하며, 5MB 초과 파일은 건너뛴다. 즉시 실행이 필요하면 `POST /normalization/s3/scan`을 호출한다.
+- **S3 주기 스캔 (`#63`, `#65`)**: `JEVE_S3_SCAN_ENABLED=true`, `JEVE_S3_SCAN_PREFIX=n_data/n_raw/`, `JEVE_S3_SCAN_INTERVAL_SECONDS=30`. 각 파일의 ETag를 `jev_api.profiles.source_version`과 비교해 신규·변경 파일만 접수하며, 5MB 초과 파일은 건너뛴다. 즉시 실행이 필요하면 `POST /normalization/s3/scan`을 호출한다. S3에서 프로필 파일 전체를 삭제해도 스캔은 이를 감지하지 않는다. 개별 이력을 삭제하려면 해당 이력을 뺀 프로필 JSON을 다시 업로드한다.
 - **기준일 고정 (`#65`)**: API·워커 모두 `JEVE_AS_OF=20261201`로 고정해 참여 중/예정 종료 판정 기준을 데이터 기준일과 일치시킨다.
 - **내부 호출 토큰 (`#67`)**: API 서버(`app/main.py`)는 `JEVE_API_MODE=live`(기본값)에서 `INTERNAL_API_TOKEN`이 비어 있으면 기동을 거부한다(fail-fast). `/health`·`/ready` 외 모든 엔드포인트는 `X-Internal-Token`이 일치해야 하며, 다르면 `401`이다. 로컬 `demo` 모드에서만 토큰 없이 실행할 수 있다(워커는 토큰 대신 Jev 키를 사용한다).
 - **공용 RDS 동기화 (`#56`, `#59`, `#61`)**: `JEVE_SYNC_FINAL_RDS=true` 상태로 운영한다. 세 갈래가 확정되면 `final.participation`, `final.participation_segment`, `final.person_tech`(`HAS_SKILL` 숙련도)를 재계산하고 `ops.outbox`에 `UPSERT`/`DELETE` 이벤트를 같은 트랜잭션으로 적재한다. `jev_api.outbox`(`/normalization/outbox*`)는 구 호환용이며, `jeve-graphdb#31` 소비자가 `ops.outbox`로 전환된 뒤 제거한다.
@@ -118,7 +118,7 @@ SKALA 클러스터 제약으로 SQS를 쓰지 않고, 워커(`jeve-jev-worker`)�
 
 PR마다 `.github/workflows/ci.yml`이 격리된 PostgreSQL 18 서비스 컨테이너에 `tests/schema/rds_test_schema.sql`을 적용하고 전체 단위·통합 테스트를 실행한다.
 
-> **주의**: PostgreSQL 통합 테스트는 `jev_api.*` 테이블을 `TRUNCATE`하고 `dictionary.rule_version`에서 `baseline`이 아닌 규칙을 삭제한다. 공용·개발 DB 보호를 위해 호스트가 `localhost`/`127.0.0.1`이 아니면 기본적으로 통합 테스트를 건너뛰며(`JEVE_TEST_ALLOW_DB=1` 필요), 로컬 실행 시에도 반드시 아래와 같이 **테스트 전용 일회용 컨테이너**를 사용한다.
+> **주의**: PostgreSQL 통합 테스트는 `jev_api.*` 테이블을 `TRUNCATE`하고 `dictionary.rule_version`에서 `baseline`이 아닌 규칙을 삭제한다. 공용·개발 DB나 기존 로컬 DB의 오삭제를 막기 위해 통합 테스트는 `JEVE_TEST_DATABASE_URL`이 지정되고 `tests/schema/rds_test_schema.sql`이 생성하는 표식 테이블(`jeve_test.fixture_ready`)이 있는 DB에서만 실행된다. 로컬 실행 시에는 아래와 같이 **테스트 전용 일회용 컨테이너**를 사용한다.
 
 ```bash
 python -m pip install -r requirements-api.txt 'httpx>=0.27,<1'
@@ -129,7 +129,7 @@ python -m pip install -r requirements-api.txt 'httpx>=0.27,<1'
     -e POSTGRES_DB=jeve postgres:18)
   trap 'docker stop "$test_pg" >/dev/null' EXIT
 
-  export JEVE_DATABASE_URL="postgresql://jeve:jeve@$(docker port "$test_pg" 5432/tcp)/jeve?sslmode=disable"
+  export JEVE_TEST_DATABASE_URL="postgresql://jeve:jeve@$(docker port "$test_pg" 5432/tcp)/jeve?sslmode=disable"
   export JEVE_AS_OF=20261201
 
   for _ in $(seq 1 30); do
@@ -137,7 +137,7 @@ python -m pip install -r requirements-api.txt 'httpx>=0.27,<1'
     sleep 1
   done
 
-  psql -X "$JEVE_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
+  psql -X "$JEVE_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/schema/rds_test_schema.sql
   python -c 'from tests.test_fastapi_flow import PG_READY; assert PG_READY'
   python -m unittest discover -s tests -v
 )

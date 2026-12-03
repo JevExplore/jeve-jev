@@ -5,7 +5,6 @@ import json
 import os
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlsplit
 
 from tests.test_fastapi_flow import (
     FIRST_ROW,
@@ -13,6 +12,7 @@ from tests.test_fastapi_flow import (
     PG_READY,
     PROFILE_PATH,
     SECOND_ROW,
+    TEST_DSN,
     TEST_PERSONS,
     _reset_test_state,
     _seed_test_masters,
@@ -22,20 +22,10 @@ from tests.test_fastapi_flow import (
 if PG_READY:
     from fastapi.testclient import TestClient
 
-    from app.db import Database, dsn_from_env
+    from app.db import Database
     from app.main import create_app
     from app.s3_source import scan_s3_prefix
     from tests.test_jev_loop_project_row import RESOURCES
-
-
-def _is_local_pg():
-    if not PG_READY:
-        return False
-    host = (urlsplit(dsn_from_env()).hostname or "").lower()
-    return host in ("localhost", "127.0.0.1", "::1")
-
-
-LOCAL_PG_READY = _is_local_pg()
 
 
 class _FakePaginator:
@@ -76,11 +66,11 @@ class _FakeS3:
         self.closed = True
 
 
-@unittest.skipUnless(LOCAL_PG_READY, "로컬 PostgreSQL(localhost/127.0.0.1)과 API 의존성이 필요합니다.")
+@unittest.skipUnless(PG_READY, "API 의존성과 JEVE_TEST_DATABASE_URL(테스트 전용 스키마 적용 PostgreSQL)이 필요합니다.")
 class S3ScanFlow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.db = Database(dsn_from_env(), min_size=1, max_size=4)
+        cls.db = Database(TEST_DSN, min_size=1, max_size=4)
         cls.db.initialize()
         with cls.db.transaction() as conn:
             _seed_test_masters(conn)
