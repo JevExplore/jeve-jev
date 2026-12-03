@@ -24,14 +24,20 @@ else:
     TestClient = None
 
 
+TEST_DSN = os.environ.get("JEVE_TEST_DATABASE_URL", "").strip()
+
+
 def _pg_available():
-    if not TestClient:
+    if not TestClient or not TEST_DSN:
         return False
-    db = Database(dsn_from_env(), min_size=1, max_size=2)
+    db = Database(TEST_DSN, min_size=1, max_size=2)
     try:
         with db.transaction(write=False) as conn:
-            conn.execute("SELECT 1").fetchone()
-        return True
+            row = conn.execute(
+                """SELECT current_database() = 'jeve_test'
+                          AND to_regclass('jeve_test.fixture_ready') IS NOT NULL AS ready"""
+            ).fetchone()
+            return bool(row and row["ready"])
     except Exception:
         return False
     finally:
@@ -142,11 +148,11 @@ def _reset_test_state(conn):
     )
 
 
-@unittest.skipUnless(PG_READY, "API 의존성(psycopg/fastapi/httpx)과 로컬 PostgreSQL이 필요합니다.")
+@unittest.skipUnless(PG_READY, "API 의존성과 JEVE_TEST_DATABASE_URL(테스트 전용 스키마 적용 PostgreSQL)이 필요합니다.")
 class FastApiFlow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.db = Database(dsn_from_env(), min_size=1, max_size=4)
+        cls.db = Database(TEST_DSN, min_size=1, max_size=4)
         cls.db.initialize()
         with cls.db.transaction() as conn:
             _seed_test_masters(conn)
