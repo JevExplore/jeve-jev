@@ -17,14 +17,15 @@ from app.workers import database_from_env
 
 LOGGER = logging.getLogger(__name__)
 INTERNAL_TOKEN_HEADER = "X-Internal-Token"
-OPEN_PATHS = {"/health"}   # 쿠버네티스 probe
+OPEN_PATHS = {"/health", "/ready"}   # 쿠버네티스 probe
 
 
 def create_app(db=None, get_resources=None, internal_token=None):
     """internal_token이 없으면 환경변수 INTERNAL_API_TOKEN(Spring과 같은 값)을 쓴다.
 
-    값이 있으면 /health 말고는 X-Internal-Token이 같아야 받는다. 검토 결정의 actor는 이 토큰을 가진
-    Spring이 로그인한 계정으로 넣은 값만 믿는다. 값이 없으면(로컬 개발) 확인하지 않고 경고만 남긴다.
+    값이 있으면 /health, /ready 말고는 X-Internal-Token이 같아야 받는다. 검토 결정의 actor는 이 토큰을 가진
+    Spring이 로그인한 계정으로 넣은 값만 믿는다. 값이 없으면 JEVE_API_MODE=live(배포)에서는 기동하지 않고,
+    그 밖(로컬 개발, demo)에서는 확인하지 않고 경고만 남긴다.
     """
     @asynccontextmanager
     async def lifespan(application):
@@ -39,6 +40,11 @@ def create_app(db=None, get_resources=None, internal_token=None):
         )
         application.state.internal_token = internal_token or os.getenv("INTERNAL_API_TOKEN", "").strip() or None
         if application.state.internal_token is None:
+            # Secret 키 누락·오타로 검토 결정, 프로필 덮어쓰기 API가 인증 없이 열린 채 배포되지 않게
+            if os.getenv("JEVE_API_MODE", "").strip().lower() == "live":
+                if owned_db:
+                    database.close()
+                raise RuntimeError("live 모드에서는 INTERNAL_API_TOKEN이 필요합니다.")
             LOGGER.warning("INTERNAL_API_TOKEN이 없어 내부 토큰 확인 없이 받음 (로컬 개발용)")
         try:
             yield
@@ -63,6 +69,18 @@ def create_app(db=None, get_resources=None, internal_token=None):
 
     @application.get("/health")
     def health():
+        """liveness. 프로세스만 봄 (DB가 잠깐 끊겨도 재시작하지 않게)"""
+        return {"status": "ok"}
+
+    @application.get("/ready")
+    def ready(request: Request):
+        """readiness. DB에 못 붙으면 503이라 Service에서 빠짐"""
+        try:
+            with request.app.state.db.transaction(write=False) as connection:
+                connection.execute("SELECT 1").fetchone()
+        except Exception:
+            LOGGER.warning("readiness DB 확인 실패", exc_info=False)
+            return JSONResponse(status_code=503, content={"status": "unavailable"})
         return {"status": "ok"}
 
     return application
