@@ -3,6 +3,10 @@ name: deploy
 on:
   push:
     branches: [main]
+    # 문서만 바뀐 머지는 build·배포 안 돎 (server, client와 같음). 코드가 하나라도 섞이면 그대로 돎
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -72,20 +76,26 @@ jobs:
           docker push "$IMAGE"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           echo "GIT_SHA=$GIT_SHA" >> "$GITHUB_ENV"
-      - name: Deploy to EKS (skala-pg / p2-3)
-        id: deploy
+      # kubeconfig, service 적용까지는 Deployment를 안 바꿈. 여기서 실패하면 되돌릴 게 없어서 롤백 안 함
+      - name: Prepare EKS (skala-pg / p2-3)
         run: |
           aws eks update-kubeconfig --name "${EKS_CLUSTER}" --region "${AWS_REGION}"
           kubectl -n "${K8S_NAMESPACE}" apply -f k8s/service.yaml
-          sed "s|__IMAGE__|${IMAGE}|g" k8s/deployment.yaml | kubectl -n "${K8S_NAMESPACE}" apply -f -
-          kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${DEPLOYMENT_NAME}" --timeout=300s
-      # 롤아웃이 끝난 뒤에만 남김 (실패해서 되돌린 실행에 새 커밋이 찍히지 않게). 따로 둬서 기록이 실패해도 아래 롤백 조건(deploy 실패)에 안 걸림
+      - name: Apply deployment
+        run: sed "s|__IMAGE__|${IMAGE}|g" k8s/deployment.yaml | kubectl -n "${K8S_NAMESPACE}" apply -f -
+      - name: Wait for rollout
+        id: rollout
+        run: kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${DEPLOYMENT_NAME}" --timeout=300s
+      # 롤아웃이 끝난 뒤에만 남김 (실패해서 되돌린 실행에 새 커밋이 찍히지 않게). 따로 둬서 기록이 실패해도 아래 롤백 조건에 안 걸림
       - name: 배포 커밋 기록
         run: echo "배포 커밋 \`$GIT_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-      - name: Rollout failure diagnostics & rollback
-        if: failure() && steps.deploy.outcome == 'failure'
+      - name: Rollout failure diagnostics
+        if: failure()
         run: |
           kubectl -n "${K8S_NAMESPACE}" get pods -l "app=${DEPLOYMENT_NAME}" -o wide || true
           kubectl -n "${K8S_NAMESPACE}" describe pods -l "app=${DEPLOYMENT_NAME}" | tail -40 || true
           kubectl -n "${K8S_NAMESPACE}" logs -l "app=${DEPLOYMENT_NAME}" --tail=50 --all-containers || true
-          kubectl -n "${K8S_NAMESPACE}" rollout undo "deployment/${DEPLOYMENT_NAME}" || true
+      # 새 이미지를 적용한 뒤 롤아웃이 실패했을 때만 이전 리비전으로 (적용 전 실패로 정상 버전을 되돌리지 않게)
+      - name: Rollback
+        if: failure() && steps.rollout.outcome == 'failure'
+        run: kubectl -n "${K8S_NAMESPACE}" rollout undo "deployment/${DEPLOYMENT_NAME}" || true
