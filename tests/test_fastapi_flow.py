@@ -527,6 +527,18 @@ class FastApiFlow(unittest.TestCase):
         refused = self.decide(card, action="approve", project_id="P1", register_alias=True)
         self.assertEqual(refused.status_code, 422)
 
+    def test_dashboard_cells_count_every_branch_card_while_rows_count_once(self):
+        # 한 행에서 역할과 기술 카드가 같이 뜨면 rows.pending은 1, cells.pending은 2
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인", tech="알 수 없는 기술표기"))
+        self.process()
+        summary = self.client.get("/dashboard/summary").json()
+        cards = self.client.get("/reviews").json()
+        self.assertEqual(summary["rows"]["pending"], 1)
+        self.assertGreaterEqual(len(cards), 2)
+        self.assertEqual(summary["cells"]["pending"], len(cards))
+        self.assertEqual(summary["cells"]["pending"], sum(summary["pending_by_branch"].values()))
+        self.assertEqual(summary["cells"]["total"], 3)
+
     # ------------------------------------------------------------ #38 관리자 홈 요약, 처리 내역, 사전
     def test_dashboard_summary_and_changes(self):
         self.submit(FIRST_ROW, dict(SECOND_ROW, role="영문 약칭 확인"))
@@ -535,6 +547,9 @@ class FastApiFlow(unittest.TestCase):
         summary = self.client.get("/dashboard/summary").json()
         self.assertEqual(summary["rows"], {"total": 2, "in_progress": 0, "auto": 1, "reviewed": 0, "pending": 1})
         self.assertEqual(summary["pending_by_branch"], {"client_project": 0, "tech": 0, "role": 1})
+        # 칸 단위: 행 2개 × 갈래 3칸. 검토 대기 목록의 카드 수(1)와 pending이 같다
+        self.assertEqual(summary["cells"], {"total": 6, "in_progress": 0, "auto": 5, "reviewed": 0, "pending": 1, "held": 0})
+        self.assertEqual(summary["cells"]["pending"], len(self.client.get("/reviews").json()))
         self.assertEqual(summary["confidence_by_branch"]["client_project"], {"high": 0, "medium": 0, "low": 0})
         self.assertEqual(summary["confidence_by_branch"]["tech"], {"high": 0, "medium": 0, "low": 0})
         self.assertEqual(sum(summary["confidence_by_branch"]["role"].values()), 1)
@@ -548,6 +563,7 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"], register_alias=True).status_code, 200)
         summary = self.client.get("/dashboard/summary").json()
         self.assertEqual((summary["rows"]["reviewed"], summary["rows"]["pending"]), (1, 0))
+        self.assertEqual(summary["cells"], {"total": 6, "in_progress": 0, "auto": 5, "reviewed": 1, "pending": 0, "held": 0})
         self.assertEqual(summary["oldest_waiting_days"], None)
         self.assertEqual(summary["oldest_waiting_days_by_branch"], {"client_project": None, "tech": None, "role": None})
         self.assertEqual(summary["daily_approvals"][-1]["approved"], 1)

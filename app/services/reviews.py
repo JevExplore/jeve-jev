@@ -407,6 +407,25 @@ def dashboard_summary(db, top=10):
             rows["pending"] += 1
         else:
             rows["reviewed"] += 1
+    # 칸(갈래) 단위 집계. 행 하나는 갈래 BRANCHES(3개)칸이고, 카드는 칸마다 최대 하나라서 pending은 검토 대기 목록의 카드 수와 같다.
+    # rows는 한 행에 카드가 여러 갈래로 뜨면 행 수가 카드 수보다 작아서 화면의 두 숫자가 어긋났다
+    task_status = {(task["row_id"], task["revision"], task["branch"]): task["status"] for task in tasks}
+    cells = {"total": 0, "in_progress": 0, "auto": 0, "reviewed": 0, "pending": 0, "held": 0}
+    for row in latest:
+        for branch in BRANCHES:
+            cells["total"] += 1
+            if not row["judged"]:
+                cells["in_progress"] += 1
+                continue
+            status = task_status.get((row["row_id"], row["revision"], branch))
+            if status is None:
+                cells["auto"] += 1
+            elif status == "open":
+                cells["pending"] += 1
+            elif status == "changes_requested":
+                cells["held"] += 1          # 작성자에게 수정을 요청해 둔 카드 (검토 대기 목록에는 안 보임)
+            else:
+                cells["reviewed"] += 1
     pending_by_branch = dict.fromkeys(BRANCHES, 0)
     bands = {"high": 0, "medium": 0, "low": 0}
     confidence_by_branch = {branch: {"high": 0, "medium": 0, "low": 0} for branch in BRANCHES}
@@ -429,7 +448,8 @@ def dashboard_summary(db, top=10):
     recent = [{"date": (today - datetime.timedelta(days=offset)).isoformat(),
                "approved": days.get((today - datetime.timedelta(days=offset)).isoformat(), 0)} for offset in range(6, -1, -1)]
     repeated = sorted(notations.items(), key=lambda item: (-item[1], item[0]))[:top]
-    return {"timezone": "Asia/Seoul", "rows": rows, "pending_by_branch": pending_by_branch, "confidence_bands": bands,
+    return {"timezone": "Asia/Seoul", "rows": rows, "cells": cells, "pending_by_branch": pending_by_branch,
+            "confidence_bands": bands,
             "confidence_by_branch": confidence_by_branch, "oldest_waiting_days": oldest,
             "oldest_waiting_days_by_branch": oldest_by_branch, "daily_approvals": recent,
             "repeated_notations": [{"branch": branch, "text": text, "count": count} for (branch, text), count in repeated]}
