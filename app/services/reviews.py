@@ -152,8 +152,10 @@ def _list_reviews_by_confidence(db, person_id, status, limit, offset, cursor, br
 def open_review(db, row_id, source_revision, branch):
     """Open a card for an existing result without changing its published values."""
     with db.transaction() as connection:
+        # FOR SHARE: 원천 교체(_replace_row)가 active를 끄는 UPDATE와 순서가 갈리게 한다. 확인 직후 교체가 끝나면
+        # 옛 버전에 열린 카드가 새로 생겨 목록에는 남고 요약(active만 셈)에서는 빠진다
         source = connection.execute(
-            "SELECT revision, active FROM jev_api.source_rows WHERE row_id = %s ORDER BY revision DESC LIMIT 1",
+            "SELECT revision, active FROM jev_api.source_rows WHERE row_id = %s ORDER BY revision DESC LIMIT 1 FOR SHARE",
             (row_id,),
         ).fetchone()
         if source is None:
@@ -357,7 +359,8 @@ def confidence_band(card):
 
 
 def dashboard_summary(db, top=10):
-    with db.transaction(write=False) as connection:
+    # 행 조회와 카드 조회 사이에 워커가 판정·카드를 저장해도 한 응답 안의 숫자(rows, cells, pending_by_branch)가 어긋나지 않게 같은 스냅샷으로 읽는다
+    with db.transaction(write=False, snapshot=True) as connection:
         latest = connection.execute(
             """SELECT source.row_id, source.revision, (results.result IS NOT NULL) AS judged
                FROM jev_api.source_rows AS source

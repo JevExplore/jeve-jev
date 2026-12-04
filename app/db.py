@@ -184,12 +184,16 @@ class Database:
             self._opened = False
 
     @contextmanager
-    def transaction(self, *, write=True):
+    def transaction(self, *, write=True, snapshot=False):
+        """snapshot=True면 REPEATABLE READ라 이 트랜잭션의 모든 조회가 같은 시점의 데이터를 본다.
+        여러 번 읽어 서로 맞춰 세는 집계(관리자 홈 요약)용. 기본(READ COMMITTED)은 조회마다 새로 본다."""
         self._ensure_open()
         with self._pool.connection() as connection:
             with connection.transaction():
                 if not write:
                     connection.execute("SET TRANSACTION READ ONLY")
+                if snapshot:
+                    connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 yield connection
 
 

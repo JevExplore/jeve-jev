@@ -539,6 +539,20 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(summary["cells"]["pending"], sum(summary["pending_by_branch"].values()))
         self.assertEqual(summary["cells"]["total"], 3)
 
+    def test_dashboard_cells_split_open_and_held_cards(self):
+        # 한 행에서 역할·기술 카드가 같이 뜬 뒤 하나에 수정 요청을 보내면 열린 카드와 수정 요청 카드가 갈린다
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인", tech="알 수 없는 기술표기"))
+        self.process()
+        cards = self.client.get("/reviews").json()
+        self.assertEqual(len(cards), 2)
+        self.assertEqual(self.decide(cards[0], action="changes_requested", note="원천 수정 필요").status_code, 200)
+        summary = self.client.get("/dashboard/summary").json()
+        listed = self.client.get("/reviews")
+        self.assertEqual((summary["cells"]["pending"], summary["cells"]["held"]), (1, 1))
+        self.assertEqual(summary["cells"]["pending"], int(listed.headers["X-Total-Count"]))  # 열린 카드만 검토 대기 목록에 나온다
+        self.assertEqual(sum(summary["pending_by_branch"].values()), 2)  # 갈래별 대기는 수정 요청까지 합친 값
+        self.assertEqual(summary["rows"]["pending"], 1)
+
     # ------------------------------------------------------------ #38 관리자 홈 요약, 처리 내역, 사전
     def test_dashboard_summary_and_changes(self):
         self.submit(FIRST_ROW, dict(SECOND_ROW, role="영문 약칭 확인"))
