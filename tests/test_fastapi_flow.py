@@ -458,6 +458,48 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual([(item["id"], item["via"]) for item in role["confirmed"]], [("R0003", "dict")])
         self.assertEqual(role["trace"]["calls"], 0)
 
+    def test_baseline_year_rows_confirm_low_prob_picks_without_review(self):
+        def pick_at(probability):
+            def ask(state, questions):
+                if state.get("조각") == "개발 담당":
+                    return {"pick": {"choice": "R0003 개발자", "probabilities": {"R0003 개발자": probability}},
+                            "count": {"choice": "하나", "probabilities": {"하나": 0.9}}}
+                return ask_jev(state, questions)
+            return ask
+
+        def role_of(row_id):
+            return self.client.get(f"/normalization/rows/{row_id}").json()["result"]
+
+        # 시작일이 기준일(2022-12-31) 이하면 0.75도 확정, 사전에는 안 올라감 (0.95 미만)
+        self.submit(dict(FIRST_ROW, role="개발 담당", period="20221231 - 20230131"))
+        self.assertTrue(process_next(self.db, RESOURCES, pick_at(0.75), "20261201"))
+        result = role_of("V9999-001")
+        self.assertEqual(result["branches"]["role"]["issues"], [])
+        self.assertEqual([(item["id"], item["prob"]) for item in result["branches"]["role"]["confirmed"]],
+                         [("R0003", 0.75)])
+        self.assertEqual(result["baseline"], {"threshold": 0.7})
+        self.assertEqual(self.dictionary(), [])
+
+        # 하루 뒤 시작이면 같은 답도 검토로 (기본 0.85)
+        self.submit(dict(FIRST_ROW, role="개발 담당", period="20230101 - 20230228"))
+        self.assertTrue(process_next(self.db, RESOURCES, pick_at(0.75), "20261201"))
+        result = role_of("V9999-001")
+        self.assertEqual([issue["reason"] for issue in result["branches"]["role"]["issues"]], ["LOW_PROB"])
+        self.assertNotIn("baseline", result)
+
+        # 0.7 미만은 기준 연도 이하여도 검토로
+        self.submit(dict(FIRST_ROW, role="개발 담당", period="20220601 - 20220831"))
+        self.assertTrue(process_next(self.db, RESOURCES, pick_at(0.65), "20261201"))
+        result = role_of("V9999-001")
+        self.assertEqual([issue["reason"] for issue in result["branches"]["role"]["issues"]], ["LOW_PROB"])
+
+        # 개월 수만 있는 기간은 연도를 몰라 기본 기준
+        self.submit(dict(FIRST_ROW, role="개발 담당", period="1년 2개월"))
+        self.assertTrue(process_next(self.db, RESOURCES, pick_at(0.75), "20261201"))
+        result = role_of("V9999-001")
+        self.assertEqual([issue["reason"] for issue in result["branches"]["role"]["issues"]], ["LOW_PROB"])
+        self.assertNotIn("baseline", result)
+
     def test_user2_approve_and_register_alias(self):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
         self.process()

@@ -8,7 +8,8 @@ from contextlib import closing
 from uuid import uuid4
 
 from jev_loop import prompts
-from jev_loop.data import load_env
+from jev_loop.data import load_env, parse_period
+from jev_loop.field_pipeline import DEFAULT_THRESHOLD
 from jev_loop.growth import jev_entries
 from jev_loop.jev_client import jev_client_from_env
 from jev_loop.participation import is_approved
@@ -126,18 +127,46 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
         )
 
 
+# 기준 연도 이하 행은 데이터 관리자가 교정한 것으로 보고, Jev 확신도가 이 값 이상이면 사람 검토 없이 확정한다.
+# 0.7은 DESIGN.md의 하한. 사전 별칭 등록(growth.REGISTER 0.95)은 따로라서 이 값으로 확정한 후보는 사전에 안 올라간다.
+BASELINE_THRESHOLD = 0.7
+
+
+def baseline_threshold(connection, raw):
+    """시작일이 dictionary.catalog.baseline_cutoff 이하인 행이면 낮춘 확신도 기준, 아니면 None(기본 기준).
+
+    work.career.load_phase(rds_sync.sync_work_career)와 같은 값·같은 비교를 쓴다.
+    기간 형식이 안 맞거나 개월 수만 있는 행은 연도를 알 수 없어 기본 기준을 그대로 쓴다.
+    """
+    period = parse_period(raw.get("period"))
+    if period is None:
+        return None
+    catalog = connection.execute(
+        "SELECT baseline_cutoff FROM dictionary.catalog WHERE catalog_id = 1"
+    ).fetchone()
+    cutoff = catalog["baseline_cutoff"] if catalog else None
+    if cutoff is None or period[0] > cutoff.strftime("%Y%m%d"):
+        return None
+    return BASELINE_THRESHOLD
+
+
 def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
     """작업 하나. 사전은 RDS dictionary.rule_version 최신 상태를 반영해 쓴다."""
     job = claim_job(db)
     if job is None:
         return False
+    raw = decode(job["raw"])
     with db.transaction(write=False) as connection:
         effective = with_rules(connection, resources)
+        baseline = baseline_threshold(connection, raw)
     try:
         result = normalize_project_row(
-            decode(job["raw"]), decode(job["context"]), effective, ask_jev,
+            raw, decode(job["context"]), effective, ask_jev,
+            threshold=baseline or DEFAULT_THRESHOLD,
             as_of=as_of, strict_project_period=strict_period,
         )
+        if baseline:
+            result["baseline"] = {"threshold": baseline}
     except Exception as error:
         LOGGER.exception("정규화 작업 %s 실패", job["job_id"])
         finish_job(db, job, error=type(error).__name__)
