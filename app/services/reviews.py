@@ -152,8 +152,10 @@ def _list_reviews_by_confidence(db, person_id, status, limit, offset, cursor, br
 def open_review(db, row_id, source_revision, branch):
     """Open a card for an existing result without changing its published values."""
     with db.transaction() as connection:
+        # FOR SHARE: 원천 교체(_replace_row)가 active를 끄는 UPDATE와 순서가 갈리게 한다. 확인 직후 교체가 끝나면
+        # 옛 버전에 열린 카드가 새로 생겨 목록에는 남고 요약(active만 셈)에서는 빠진다
         source = connection.execute(
-            "SELECT revision, active FROM jev_api.source_rows WHERE row_id = %s ORDER BY revision DESC LIMIT 1",
+            "SELECT revision, active FROM jev_api.source_rows WHERE row_id = %s ORDER BY revision DESC LIMIT 1 FOR SHARE",
             (row_id,),
         ).fetchone()
         if source is None:
@@ -357,7 +359,8 @@ def confidence_band(card):
 
 
 def dashboard_summary(db, top=10):
-    with db.transaction(write=False) as connection:
+    # 행 조회와 카드 조회 사이에 워커가 판정·카드를 저장해도 한 응답 안의 숫자(rows, cells, pending_by_branch)가 어긋나지 않게 같은 스냅샷으로 읽는다
+    with db.transaction(write=False, snapshot=True) as connection:
         latest = connection.execute(
             """SELECT source.row_id, source.revision, (results.result IS NOT NULL) AS judged
                FROM jev_api.source_rows AS source
@@ -407,6 +410,25 @@ def dashboard_summary(db, top=10):
             rows["pending"] += 1
         else:
             rows["reviewed"] += 1
+    # 칸(갈래) 단위 집계. 행 하나는 갈래 BRANCHES(3개)칸이고, 카드는 칸마다 최대 하나라서 pending은 검토 대기 목록의 카드 수와 같다.
+    # rows는 한 행에 카드가 여러 갈래로 뜨면 행 수가 카드 수보다 작아서 화면의 두 숫자가 어긋났다
+    task_status = {(task["row_id"], task["revision"], task["branch"]): task["status"] for task in tasks}
+    cells = {"total": 0, "in_progress": 0, "auto": 0, "reviewed": 0, "pending": 0, "held": 0}
+    for row in latest:
+        for branch in BRANCHES:
+            cells["total"] += 1
+            if not row["judged"]:
+                cells["in_progress"] += 1
+                continue
+            status = task_status.get((row["row_id"], row["revision"], branch))
+            if status is None:
+                cells["auto"] += 1
+            elif status == "open":
+                cells["pending"] += 1
+            elif status == "changes_requested":
+                cells["held"] += 1          # 작성자에게 수정을 요청해 둔 카드 (검토 대기 목록에는 안 보임)
+            else:
+                cells["reviewed"] += 1
     pending_by_branch = dict.fromkeys(BRANCHES, 0)
     bands = {"high": 0, "medium": 0, "low": 0}
     confidence_by_branch = {branch: {"high": 0, "medium": 0, "low": 0} for branch in BRANCHES}
@@ -429,7 +451,8 @@ def dashboard_summary(db, top=10):
     recent = [{"date": (today - datetime.timedelta(days=offset)).isoformat(),
                "approved": days.get((today - datetime.timedelta(days=offset)).isoformat(), 0)} for offset in range(6, -1, -1)]
     repeated = sorted(notations.items(), key=lambda item: (-item[1], item[0]))[:top]
-    return {"timezone": "Asia/Seoul", "rows": rows, "pending_by_branch": pending_by_branch, "confidence_bands": bands,
+    return {"timezone": "Asia/Seoul", "rows": rows, "cells": cells, "pending_by_branch": pending_by_branch,
+            "confidence_bands": bands,
             "confidence_by_branch": confidence_by_branch, "oldest_waiting_days": oldest,
             "oldest_waiting_days_by_branch": oldest_by_branch, "daily_approvals": recent,
             "repeated_notations": [{"branch": branch, "text": text, "count": count} for (branch, text), count in repeated]}
