@@ -146,6 +146,55 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
     return True
 
 
+# 관리자가 화면에서 마스터를 추가하면 server가 master.change_log에 applied로 남긴다 (jeve-server#150).
+# 직접 넣은 행도 알아채도록 마스터 테이블 행 수도 같이 본다
+MASTER_SIGNATURE_SQL = """
+SELECT (SELECT count(*) FROM master.change_log WHERE status = 'applied') AS changes,
+       (SELECT max(changed_at) FROM master.change_log WHERE status = 'applied') AS last_change,
+       (SELECT count(*) FROM master.domain) AS domains,
+       (SELECT count(*) FROM master.client) AS clients,
+       (SELECT count(*) FROM master.program) AS programs,
+       (SELECT count(*) FROM master.project) AS projects,
+       (SELECT count(*) FROM master.tech) AS techs,
+       (SELECT count(*) FROM master.role) AS roles
+"""
+
+
+def master_signature(db):
+    with db.transaction(write=False) as connection:
+        row = connection.execute(MASTER_SIGNATURE_SQL).fetchone()
+    return tuple(row[key] for key in ("changes", "last_change", "domains", "clients", "programs", "projects", "techs", "roles"))
+
+
+class WorkerResources:
+    """워커가 쓰는 마스터와 사전. 마스터가 바뀌면 다시 읽는다 (#76).
+
+    확인은 interval초에 한 번만 한다 (마스터 전체를 다시 읽는 건 바뀌었을 때만).
+    이미 검토로 간 행은 다시 판정하지 않는다. 카드 답변 API는 요청마다 마스터를 새로 읽어서 새 마스터를 바로 고를 수 있다
+    """
+
+    def __init__(self, db, *, interval=None, clock=time.monotonic):
+        self.db, self.clock = db, clock
+        self.interval = float(os.getenv("JEVE_MASTER_CHECK_SECONDS", "10")) if interval is None else interval
+        self.signature = master_signature(db)   # 읽는 도중 바뀐 것도 다음 확인에서 잡히도록 먼저 본다
+        self.resources = load_resources_from_rds(db)
+        self.next_check = clock() + self.interval
+
+    def get(self):
+        if self.clock() < self.next_check:
+            return self.resources
+        self.next_check = self.clock() + self.interval
+        try:
+            signature = master_signature(self.db)
+            if signature != self.signature:
+                self.resources = load_resources_from_rds(self.db)
+                LOGGER.info("마스터가 바뀌어 다시 읽음 (applied 변경 %s건)", signature[0])
+                self.signature = signature
+        except Exception:
+            LOGGER.exception("마스터 변경 확인 실패. 이전 마스터로 계속 처리")
+        return self.resources
+
+
 HEARTBEAT_PATH = os.getenv("JEVE_WORKER_HEARTBEAT", "/tmp/jeve-worker-heartbeat")
 
 
@@ -163,7 +212,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
 
     touch_heartbeat()
     as_of = as_of_date()
-    resources = load_resources_from_rds(db)
+    resources = WorkerResources(db)
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
     scan_cfg = s3_scan_config()
     scan_enabled = (not dry_run) and scan_cfg["enabled"] and bool(scan_cfg["bucket"])
@@ -195,7 +244,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 next_scan_at = time.monotonic() + scan_cfg["interval_seconds"]
             if process_next_refresh_job(db):
                 continue
-            if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
+            if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue
             if once:
                 return
