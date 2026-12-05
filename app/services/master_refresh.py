@@ -23,7 +23,6 @@ from app.services.rds_sync import sync_work_career
 LOGGER = logging.getLogger(__name__)
 
 REFRESH_BRANCH = {"client": "client_project", "tech": "tech"}
-DICTIONARY_KIND = {"client_project": "client", "tech": "tech"}
 ACTION = "master_refresh"
 ACTOR = "jev"
 MAX_ATTEMPTS = 3
@@ -207,6 +206,9 @@ def _close_card(db, card, branch, new_card, resources, change_ids, jobs):
         if merged is None:
             return "kept"
         _check_owned(conn, jobs)
+        if branch == "client_project":
+            # 기준일이 지나 종료 유형만 바뀌지 않게 처음 판정 값을 둔다 (고객사 확정만 바뀌어야 함)
+            merged = dict(merged, period_end_type=result["common"].get("period_end_type"))
         result["branches"][branch] = merged
         conn.execute(
             "UPDATE jev_api.row_results SET result = %s WHERE row_id = %s AND revision = %s",
@@ -226,11 +228,12 @@ def _close_card(db, card, branch, new_card, resources, change_ids, jobs):
             "INSERT INTO jev_api.decision_log (task_id, action, actor, detail) VALUES (%s, %s, %s, %s)",
             (card["task_id"], ACTION, ACTOR, encode(detail)),
         )
-        # 새 작업과 같은 기준: Jev가 0.95 이상으로 고른 표기는 사전에 넣는다 (이 갈래 것만)
-        kind = DICTIONARY_KIND[branch]
-        for entry_kind, text, item_id in sorted(jev_entries(result)):
-            if entry_kind == kind:
-                register_alias(conn, resources, entry_kind, text, item_id, "jev", row_id=card["row_id"])
+        # 고객사는 새 작업과 같은 기준(Jev 0.95 이상)으로 사전에 넣는다. 기술은 넣지 않는다: 원문 전체를 다시 판정해
+        # 이미 확정됐던 표기가 다른 코드로 짝지어질 수 있어서 (코드 묶음은 같아도 표기와 코드 짝이 바뀔 수 있음)
+        if branch == "client_project":
+            for entry_kind, text, item_id in sorted(jev_entries(result)):
+                if entry_kind == "client":
+                    register_alias(conn, resources, entry_kind, text, item_id, "jev", row_id=card["row_id"])
         still_pending = any(value.get("issues") for value in result["branches"].values())
         sync_work_career(
             conn, row_id=card["row_id"], revision=card["revision"],
