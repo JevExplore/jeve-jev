@@ -271,7 +271,8 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 except Exception:
                     LOGGER.exception("S3 원천 자동 스캔 실패")
                 next_scan_at = time.monotonic() + scan_cfg["interval_seconds"]
-            if time.monotonic() >= next_master_enqueue_at:
+            # dry-run은 Jev 답이 모두 판단 불가라 작업만 소진하니 마스터 추가 재판정을 하지 않는다
+            if not dry_run and time.monotonic() >= next_master_enqueue_at:
                 try:
                     enqueue_master_refresh_jobs(db)
                 except Exception:
@@ -279,7 +280,8 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 next_master_enqueue_at = time.monotonic() + resources.interval
             if process_next_refresh_job(db):
                 continue
-            if process_next_master_refresh(db, ask_jev, as_of, strict_period=strict_period):
+            if not dry_run and process_next_master_refresh(db, ask_jev, as_of, strict_period=strict_period,
+                                                           on_progress=touch_heartbeat):
                 continue
             if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue

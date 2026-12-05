@@ -273,6 +273,9 @@ def decide(db, task_id, decision, get_resources):
         record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
         if record is None:
             raise ReviewNotFound("검토 카드를 찾을 수 없습니다.")
+        # 같은 행의 다른 카드 답변, 마스터 추가 재판정(#80)과 결과를 덮어쓰지 않게 사람 단위로 잠그고 다시 읽는다
+        connection.execute("SELECT 1 FROM jev_api.profiles WHERE person_id = %s FOR UPDATE", (record["person_id"],))
+        record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
         if not record["active"] or record["status"] == "superseded":
             raise ReviewConflict("원천 이력이 수정됐습니다. 최신 검토 카드를 열어주세요.")
         if record["decision_revision"] != decision["decision_revision"]:
@@ -499,15 +502,18 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
     """
     resources = get_resources()
     events = []
+    decided = set()   # 카드로 확정된 칸(User2 승인, 마스터 추가 재판정). 자동 확정으로 한 번 더 세지 않는다
     with db.transaction(write=False) as connection:
         for log in connection.execute(
             """SELECT log.decision_id, log.action, log.actor, log.detail, log.created_at, tasks.branch, tasks.row_id,
-                      source.person_id
+                      tasks.revision, source.person_id
                FROM jev_api.decision_log AS log
                JOIN jev_api.review_tasks AS tasks USING (task_id)
                JOIN jev_api.source_rows AS source ON source.row_id = tasks.row_id AND source.revision = tasks.revision"""
         ).fetchall():
             detail = decode(log["detail"])
+            if log["action"] != "changes_requested":
+                decided.add((log["row_id"], log["revision"], log["branch"]))
             codes = detail.get("item_ids") or [code for code in (detail.get("project_id"), detail.get("client_id")) if code]
             previous = detail.get("previous_card") or {}
             events.append({"id": f"review:{log['decision_id']}", "at": _iso(log["created_at"]), "branch": log["branch"],
@@ -516,7 +522,7 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
                            "results": _names(resources, log["branch"], codes), "actor": log["actor"],
                            "row_id": log["row_id"], "person_id": log["person_id"], "note": detail.get("note")})
         for row in connection.execute(
-            """SELECT results.row_id, results.person_id, results.result, results.created_at
+            """SELECT results.row_id, results.revision, results.person_id, results.result, results.created_at
                FROM jev_api.row_results AS results
                JOIN jev_api.source_rows AS source USING (row_id, revision)
                WHERE source.active = TRUE AND results.created_at IS NOT NULL"""
@@ -524,7 +530,7 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
             result = decode(row["result"])
             for branch in BRANCHES:
                 card = result["branches"].get(branch)
-                if not card or card.get("issues"):
+                if not card or card.get("issues") or (row["row_id"], row["revision"], branch) in decided:
                     continue
                 if branch == "client_project":
                     codes = [code for code in (card.get("project_id"), card.get("client_id")) if code]
