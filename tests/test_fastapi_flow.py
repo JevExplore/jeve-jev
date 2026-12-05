@@ -19,7 +19,8 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
     from app.rds_resources import load_resources_from_rds
     from app.s3_source import poll_sqs
     from app.services.normalization import ingest_profile
-    from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
+    from app.services.master_refresh import (MasterRefresher, claim_master_jobs, enqueue_master_refresh_jobs,
+                                             master_generation, process_next_master_refresh)
     from app.workers import WorkerResources, api_mode, master_check_interval, claim_job, database_from_env, finish_job, process_next
 else:
     TestClient = None
@@ -1081,6 +1082,57 @@ class FastApiFlow(unittest.TestCase):
         self.assertIn("P1", [item["id"] for item in auto["results"]])   # 처음 자동 확정 그대로
         review, = [c for c in changes if c["action"] == "approve"]
         self.assertIn("P2", [item["id"] for item in review["results"]])
+
+    def test_row_judged_with_old_masters_is_judged_again(self):
+        # 워커가 마스터를 읽은 뒤 고객사가 추가되면, 그 마스터로 낸 User2 대기는 저장하지 않고 다시 판정한다
+        jev = self._new_client_jev()
+        self.submit(dict(FIRST_ROW, client="뉴테크", period="20180101 - 20180630"))
+        with self.db.transaction(write=False) as conn:
+            before = master_generation(conn)
+        self._add_master("client", "C9001")
+        self.assertEqual(process_next(self.db, RESOURCES, jev, "20261201", generation=before), "stale")
+        self.assertEqual(self.client.get("/reviews").json(), [])
+        with self.db.transaction(write=False) as conn:
+            now = master_generation(conn)
+        self.assertEqual(now, before + 1)
+        self.assertTrue(process_next(self.db, load_resources_from_rds(self.db), jev, "20261201", generation=now))
+        row = self.client.get("/normalization/rows/" + FIRST_ROW["row_id"]).json()
+        self.assertEqual(row["result"]["branches"]["client_project"]["client_id"], "C9001")
+        self.assertEqual(self.client.get("/reviews").json(), [])
+
+    def test_master_refresh_runs_a_few_cards_at_a_time(self):
+        jev = self._new_client_jev()
+        self.submit(dict(FIRST_ROW, client="뉴테크", period="20180101 - 20180630"),
+                    dict(FIRST_ROW, row_id="V9999-002", client="뉴테크", period="20180701 - 20181231"))
+        self.assertTrue(process_next(self.db, RESOURCES, jev, "20261201"))
+        self.assertTrue(process_next(self.db, RESOURCES, jev, "20261201"))
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        refresher = MasterRefresher(self.db, jev, "20261201", max_cards=1)
+        self.assertTrue(refresher.step())
+        self.assertEqual(len(self.client.get("/reviews").json()), 1)   # 한 장씩
+        with self.db.transaction(write=False) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM ops.refresh_job").fetchone()["status"], "running")
+        self.assertTrue(refresher.step())
+        self.assertTrue(refresher.step())   # 남은 카드가 없음을 확인하고 끝냄
+        self.assertEqual(self.client.get("/reviews").json(), [])
+        with self.db.transaction(write=False) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM ops.refresh_job").fetchone()["status"], "done")
+        self.assertFalse(refresher.step())
+
+    def test_second_worker_waits_while_same_kind_is_running(self):
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertIsNotNone(claim_master_jobs(self.db))   # 워커 A
+        self._add_master("tech", "S9001")
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO master.change_log (entity, entity_key, change, status, changed_at)
+                   VALUES ('client', 'R9001', 'create', 'applied', now())""")   # 고객사 추가가 하나 더
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 2)
+        entity, jobs = claim_master_jobs(self.db)   # 워커 B는 기술만 잡는다
+        self.assertEqual((entity, len(jobs)), ("tech", 1))
+        self.assertIsNone(claim_master_jobs(self.db))
 
     def test_master_refresh_skips_card_answered_meanwhile(self):
         def jev(state, questions):

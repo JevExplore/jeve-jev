@@ -18,7 +18,7 @@ from jev_loop.run import quiet_dry_run
 
 from app.db import Database, decode, dsn_from_env, encode, register_alias, with_rules
 from app.rds_resources import load_resources_from_rds
-from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
+from app.services.master_refresh import MasterRefresher, enqueue_master_refresh_jobs, master_generation
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
 from app.services.refresh import process_next_refresh_job
@@ -68,9 +68,23 @@ def claim_job(db, lease_seconds=1800):
         return dict(job, lease_token=token)
 
 
-def finish_job(db, job, *, result=None, error=None, resources=None):
-    """결과 저장, 검토 카드, 참여 재계산. resources가 있으면 Jev 0.95 이상 표기를 RDS 사전에 등록한다."""
+def finish_job(db, job, *, result=None, error=None, resources=None, generation=None):
+    """결과 저장, 검토 카드, 참여 재계산. resources가 있으면 Jev 0.95 이상 표기를 RDS 사전에 등록한다.
+
+    generation은 판정에 쓴 마스터의 고객사, 기술 추가 건수. 고객사나 기술이 User2 대기로 가는데 그 사이 마스터가
+    추가됐으면 저장하지 않고 작업을 큐로 돌려 'stale'을 돌려준다. 마스터 추가 재판정이 이 행을 못 보고 끝나 이전
+    마스터로 User2 대기가 생기는 것을 막는다 (#80)
+    """
     with db.transaction() as connection:
+        if result is not None and generation is not None and any(
+            result["branches"][branch]["issues"] for branch in ("client_project", "tech") if branch in result["branches"]
+        ) and master_generation(connection) != generation:
+            connection.execute(
+                """UPDATE jev_api.row_jobs SET status = 'queued', lease_token = NULL, lease_until = NULL
+                   WHERE job_id = %s AND status = 'running' AND lease_token = %s""",
+                (job["job_id"], job["lease_token"]),
+            )
+            return "stale"
         update = connection.execute(
             """UPDATE jev_api.row_jobs SET status = %s, error = %s, lease_token = NULL, lease_until = NULL
                WHERE job_id = %s AND status = 'running' AND lease_token = %s
@@ -128,8 +142,10 @@ def finish_job(db, job, *, result=None, error=None, resources=None):
         )
 
 
-def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
-    """작업 하나. 사전은 RDS dictionary.rule_version 최신 상태를 반영해 쓴다."""
+def process_next(db, resources, ask_jev, as_of, *, strict_period=False, generation=None):
+    """작업 하나. 사전은 RDS dictionary.rule_version 최신 상태를 반영해 쓴다.
+
+    마스터가 바뀌어 저장하지 않고 큐로 돌렸으면 'stale' (워커는 마스터를 바로 다시 읽는다)"""
     job = claim_job(db)
     if job is None:
         return False
@@ -144,7 +160,8 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
         LOGGER.exception("정규화 작업 %s 실패", job["job_id"])
         finish_job(db, job, error=type(error).__name__)
     else:
-        finish_job(db, job, result=result, resources=resources)
+        if finish_job(db, job, result=result, resources=resources, generation=generation) == "stale":
+            return "stale"
     return True
 
 
@@ -152,6 +169,8 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
 # 직접 넣은 행도 알아채도록 마스터 테이블 행 수도 같이 본다
 MASTER_SIGNATURE_SQL = """
 SELECT (SELECT count(*) FROM master.change_log WHERE status = 'applied') AS changes,
+       (SELECT count(*) FROM master.change_log
+         WHERE status = 'applied' AND change = 'create' AND entity IN ('client', 'tech')) AS generation,
        (SELECT max(changed_at) FROM master.change_log WHERE status = 'applied') AS last_change,
        (SELECT count(*) FROM master.domain) AS domains,
        (SELECT count(*) FROM master.client) AS clients,
@@ -167,7 +186,8 @@ def master_signature(db):
         # 잠금 등으로 오래 막히면 작업 처리까지 멈추니 짧게 끊고, 실패로 보고 이전 마스터로 계속 처리
         connection.execute("SET LOCAL statement_timeout = '2s'")
         row = connection.execute(MASTER_SIGNATURE_SQL).fetchone()
-    return tuple(row[key] for key in ("changes", "last_change", "domains", "clients", "programs", "projects", "techs", "roles"))
+    return tuple(row[key] for key in ("changes", "generation", "last_change", "domains", "clients", "programs",
+                                      "projects", "techs", "roles"))
 
 
 DEFAULT_MASTER_CHECK_SECONDS = 10.0
@@ -205,6 +225,8 @@ class WorkerResources:
             # 확인만 실패하면 마스터는 읽고 시작한다. 다음 확인이 되는 순간 한 번 다시 읽는다
             LOGGER.exception("처음 마스터 변경 확인 실패. 마스터를 읽고 시작해 다음 주기에 다시 확인")
             self.signature = None
+        # 읽은 마스터의 고객사, 기술 추가 건수 (finish_job이 저장 직전에 비교). 확인이 안 되면 None이라 비교하지 않는다
+        self.generation = self.signature[1] if self.signature else None
         self.resources = load_resources_from_rds(db)
         self.next_check = clock() + self.interval
 
@@ -218,9 +240,15 @@ class WorkerResources:
                 self.resources = load_resources_from_rds(self.db)
                 LOGGER.info("마스터가 바뀌어 다시 읽음 (applied 변경 %s건)", signature[0])
                 self.signature = signature
+            self.generation = signature[1]
         except Exception:
             LOGGER.exception("마스터 변경 확인 실패. 이전 마스터로 계속 처리")
+            self.generation = None   # 확인이 안 되면 저장 직전 비교도 하지 않는다 (같은 행을 계속 다시 돌지 않게)
         return self.resources
+
+    def check_now(self):
+        """다음 get()에서 바로 마스터 변경을 확인한다"""
+        self.next_check = self.clock()
 
 
 HEARTBEAT_PATH = os.getenv("JEVE_WORKER_HEARTBEAT", "/tmp/jeve-worker-heartbeat")
@@ -248,6 +276,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
     failed_versions = {}
     next_scan_at = 0.0
     next_master_enqueue_at = 0.0
+    refresher = MasterRefresher(db, ask_jev, as_of, strict_period=strict_period, on_progress=touch_heartbeat)
     if scan_enabled:
         LOGGER.info(
             "S3 원천 자동 스캔 활성화: s3://%s/%s (주기 %d초)",
@@ -280,10 +309,15 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 next_master_enqueue_at = time.monotonic() + resources.interval
             if process_next_refresh_job(db):
                 continue
-            if not dry_run and process_next_master_refresh(db, ask_jev, as_of, strict_period=strict_period,
-                                                           on_progress=touch_heartbeat):
+            # 새 행 판정을 먼저 하고, User2 대기 다시 판정은 몇 장씩 끼워서 돈다
+            current = resources.get()
+            outcome = process_next(db, current, ask_jev, as_of, strict_period=strict_period,
+                                   generation=resources.generation)
+            if outcome == "stale":
+                resources.check_now()
+            if not dry_run and refresher.step():
                 continue
-            if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
+            if outcome:
                 continue
             if once:
                 return
