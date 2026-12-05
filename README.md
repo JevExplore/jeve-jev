@@ -27,6 +27,7 @@ flowchart LR
     Reg --> Jobs["RDB 원천 버전과 작업 큐 (jev_api)"]
     Jobs --> Normalize["정규화 워커 (app/workers.py)"]
     Refresh["사전 변경 재판정 (ops.refresh_job)"] --> Normalize
+    MasterRefresh["고객사, 기술 마스터 추가 시 그 갈래 카드 재판정 (MASTER_CHANGE)"] --> Work
     Normalize --> Engine["jev_loop 사전, Master, Jev"]
     Engine --> Work["RDB 판정(work.career)과 검토 카드"]
     Admin["User2 검토 API"] --> Work
@@ -42,6 +43,7 @@ flowchart LR
 | `app/s3_source.py`, `app/services/normalization.py` | S3 `n_data/n_raw/` ETag 비교 스캔·단건 프로필 접수, `row_id`별 변경 감지 및 작업 등록 |
 | `app/workers.py`, `app/rds_resources.py`, `jev_loop/` | 공용 RDS 마스터·사전 로드, S3 주기 스캔, `ops.refresh_job` 소비, 원천 행 정규화 및 heartbeat 갱신 |
 | `app/services/refresh.py` | 별칭 사전 추가·비활성화 시 생성된 `ops.refresh_job(RULE_CHANGE)`을 소비해 영향 행 재판정 큐 등록 |
+| `app/services/master_refresh.py` | 고객사, 기술 마스터 추가(`master.change_log`)마다 `ops.refresh_job(MASTER_CHANGE)`을 만들고 그 갈래의 열린 카드만 다시 판정 (#80) |
 | `app/services/reviews.py` | User2의 승인과 수정 요청, 버전 충돌 검사, 결정 이력, 검토·처리 내역 필터 조회 |
 | `app/db.py`, `app/services/publication.py`, `app/services/rds_sync.py` | 원천·판정 보존, 확정 참여(`final.participation`)·기술 숙련도(`final.person_tech`)·`ops.outbox` 동시 반영 |
 
@@ -102,7 +104,12 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
   - 표기 하나는 코드 하나. Jev 등록이 다른 코드와 부딪히면 그 표기를 막고(`blocked`), User2 등록이 부딪히거나 막힌 표기면 `409`로 알려 주고 아무것도 바꾸지 않는다
   - 시작 사전에 있는 표기, 팀이 정할 수 없는 표기(`팀장`, `Architect`, `사업관리`, `품질관리`, `이슈관리`), 프로젝트명은 등록하지 않는다
   - 관리자가 별칭 사전 화면에서 규칙을 추가·비활성화하면 `jeve-server`가 `ops.refresh_job(RULE_CHANGE)`을 적재하고, 워커(`app/services/refresh.py`)가 영향 받는 활성 원천 행을 재판정 큐에 자동 등록한다
-- **새 마스터는 워커가 다시 읽는다 (#76).** 관리자가 화면에서 마스터를 추가하면 `jeve-server`가 `master.change_log`에 `applied`로 남긴다. 워커는 10초(`JEVE_MASTER_CHECK_SECONDS`)마다 `change_log`와 마스터 테이블 행 수를 보고, 바뀌었으면 마스터를 다시 읽는다. 이미 검토로 간 행은 다시 판정하지 않는다(카드 답변 API는 요청마다 마스터를 새로 읽어서 기존 카드에서도 새 마스터 코드를 받는다. 검토 화면은 '목록에 없음'에서 `GET /admin/masters`로 전체 마스터를 검색해 고른다)
+- **새 마스터는 워커가 다시 읽는다 (#76).** 관리자가 화면에서 마스터를 추가하면 `jeve-server`가 `master.change_log`에 `applied`로 남긴다. 워커는 10초(`JEVE_MASTER_CHECK_SECONDS`)마다 `change_log`와 마스터 테이블 행 수를 보고, 바뀌었으면 마스터를 다시 읽는다. 이미 검토로 간 행은 아래 고객사, 기술 마스터 추가 때만 다시 판정한다(카드 답변 API는 요청마다 마스터를 새로 읽어서 기존 카드에서도 새 마스터 코드를 받는다. 검토 화면은 '목록에 없음'에서 `GET /admin/masters`로 전체 마스터를 검색해 고른다)
+- **고객사, 기술 마스터가 추가되면 그 갈래의 열린 카드를 다시 판정한다 (#80).** 예를 들어 마스터에 없던 입사 전 직장 A가 적힌 카드 6장은 A를 고객사 마스터에 추가하면 User2가 누르지 않아도 닫힌다.
+  - 워커가 `master.change_log`(applied, create, `client` 또는 `tech`)마다 `ops.refresh_job(MASTER_CHANGE)`을 하나 만들고, 같은 종류의 밀린 작업을 묶어 열린 카드를 한 번만 돈다
+  - 고객사는 `client_project`, 기술은 `tech` 갈래만 새 마스터로 다시 판정한다. 행 revision, 다른 갈래, 확정된 칸은 그대로 둔다
+  - 확정되면 카드를 닫고 처리 내역에 `master_refresh`(처리자 `jev`)로 남긴다. Jev가 0.95 이상으로 고른 표기는 새 행과 같이 사전에 넣는다. 여전히 애매하면 카드를 건드리지 않는다(User2가 보던 카드가 바뀌지 않게)
+  - 다시 판정하는 사이 User2가 먼저 답한 카드는 건너뛴다. 프로젝트, 역할 마스터 추가는 대상이 아니다
 - 워커는 참여 기간을 품는 계약이 없으면 그 고객사 전체 계약으로 넓혀 묻는다(채택 파이프라인과 같음). `--strict-period`를 주면 넓히지 않고 `PROJECT_PERIOD_CONFLICT` 카드로 보낸다
 
 ### S3 연동 및 운영 기준 (EKS `p2-3`)
