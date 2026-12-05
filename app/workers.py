@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import math
 import os
 import time
 from contextlib import closing
@@ -166,6 +167,24 @@ def master_signature(db):
     return tuple(row[key] for key in ("changes", "last_change", "domains", "clients", "programs", "projects", "techs", "roles"))
 
 
+DEFAULT_MASTER_CHECK_SECONDS = 10.0
+
+
+def master_check_interval():
+    """JEVE_MASTER_CHECK_SECONDS. 비었거나 숫자가 아니거나 0 이하, 무한대면 기본 10초"""
+    text = os.getenv("JEVE_MASTER_CHECK_SECONDS", "").strip()
+    if not text:
+        return DEFAULT_MASTER_CHECK_SECONDS
+    try:
+        value = float(text)
+    except ValueError:
+        value = None
+    if value is None or not math.isfinite(value) or value <= 0:
+        LOGGER.warning("JEVE_MASTER_CHECK_SECONDS=%r는 쓸 수 없어 기본 %s초로 확인", text, DEFAULT_MASTER_CHECK_SECONDS)
+        return DEFAULT_MASTER_CHECK_SECONDS
+    return value
+
+
 class WorkerResources:
     """워커가 쓰는 마스터와 사전. 마스터가 바뀌면 다시 읽는다 (#76).
 
@@ -175,8 +194,13 @@ class WorkerResources:
 
     def __init__(self, db, *, interval=None, clock=time.monotonic):
         self.db, self.clock = db, clock
-        self.interval = float(os.getenv("JEVE_MASTER_CHECK_SECONDS", "10")) if interval is None else interval
-        self.signature = master_signature(db)   # 읽는 도중 바뀐 것도 다음 확인에서 잡히도록 먼저 본다
+        self.interval = master_check_interval() if interval is None else interval
+        try:
+            self.signature = master_signature(db)   # 읽는 도중 바뀐 것도 다음 확인에서 잡히도록 먼저 본다
+        except Exception:
+            # 확인만 실패하면 마스터는 읽고 시작한다. 다음 확인이 되는 순간 한 번 다시 읽는다
+            LOGGER.exception("처음 마스터 변경 확인 실패. 마스터를 읽고 시작해 다음 주기에 다시 확인")
+            self.signature = None
         self.resources = load_resources_from_rds(db)
         self.next_check = clock() + self.interval
 

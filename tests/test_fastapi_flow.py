@@ -19,7 +19,7 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
     from app.rds_resources import load_resources_from_rds
     from app.s3_source import poll_sqs
     from app.services.normalization import ingest_profile
-    from app.workers import WorkerResources, api_mode, claim_job, database_from_env, finish_job, process_next
+    from app.workers import WorkerResources, api_mode, master_check_interval, claim_job, database_from_env, finish_job, process_next
 else:
     TestClient = None
 
@@ -775,32 +775,50 @@ class FastApiFlow(unittest.TestCase):
         self.assertIn("S0041 Java", loaded["tech"]["catalog"])
         self.assertIn("R0001 PM", loaded["role"]["catalog"])
 
-    def test_worker_reloads_masters_after_admin_adds_one(self):
-        # 관리자가 마스터를 추가하면(master.change_log applied) 확인 주기가 지난 뒤 워커가 다시 읽는다 (#76)
+    def test_worker_reloads_masters_when_project_is_inserted_directly(self):
+        # 변경 기록 없이 마스터 행만 늘어도 확인 주기가 지난 뒤 다시 읽는다 (#76)
         now = [0.0]
         worker = WorkerResources(self.db, interval=10, clock=lambda: now[0])
         first = worker.get()
         self.assertNotIn("P9002", first["client_project"]["masters"]["project_by_id"])
-        try:
-            with self.db.transaction() as conn:
-                conn.execute(
-                    """INSERT INTO master.project (project_id, name, client_id, domain_id, contract_start, contract_end)
-                       VALUES ('P9002', 'SKT 새 상담 플랫폼', 'C1', 'D1', '2025-01-01', '2025-12-31')"""
-                )
-                conn.execute(
-                    """INSERT INTO master.change_log (entity, entity_key, change, status, after_value, changed_at)
-                       VALUES ('project', 'P9002', 'create', 'applied', '{"name": "SKT 새 상담 플랫폼"}', now())"""
-                )
-            self.assertIs(worker.get(), first)   # 확인 주기 전에는 그대로
-            now[0] = 10
-            second = worker.get()
-            self.assertEqual(second["client_project"]["masters"]["project_by_id"]["P9002"]["name"], "SKT 새 상담 플랫폼")
-            now[0] = 20
-            self.assertIs(worker.get(), second)   # 바뀐 게 없으면 다시 읽지 않는다
-        finally:
-            with self.db.transaction() as conn:
-                conn.execute("DELETE FROM master.change_log WHERE entity_key = 'P9002'")
-                conn.execute("DELETE FROM master.project WHERE project_id = 'P9002'")
+        self.addCleanup(self._delete_test_masters)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO master.project (project_id, name, client_id, domain_id, contract_start, contract_end)
+                   VALUES ('P9002', 'SKT 새 상담 플랫폼', 'C1', 'D1', '2025-01-01', '2025-12-31')"""
+            )
+        self.assertIs(worker.get(), first)   # 확인 주기 전에는 그대로
+        now[0] = 10
+        second = worker.get()
+        self.assertEqual(second["client_project"]["masters"]["project_by_id"]["P9002"]["name"], "SKT 새 상담 플랫폼")
+        now[0] = 20
+        self.assertIs(worker.get(), second)   # 바뀐 게 없으면 다시 읽지 않는다
+
+    def test_worker_reloads_masters_when_change_log_is_applied(self):
+        # 마스터 행 수는 그대로여도 관리자 변경 기록(applied)이 늘면 다시 읽는다 (#76)
+        now = [0.0]
+        worker = WorkerResources(self.db, interval=10, clock=lambda: now[0])
+        first = worker.get()
+        self.addCleanup(self._delete_test_masters)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO master.change_log (entity, entity_key, change, status, after_value, changed_at)
+                   VALUES ('project', 'P9002', 'create', 'applied', '{"name": "SKT 새 상담 플랫폼"}', now())"""
+            )
+        now[0] = 10
+        self.assertIsNot(worker.get(), first)
+
+    def test_worker_starts_even_if_first_master_check_fails(self):
+        now = [0.0]
+        with patch("app.workers.master_signature", side_effect=RuntimeError("권한 없음")):
+            worker = WorkerResources(self.db, interval=10, clock=lambda: now[0])
+        first = worker.get()
+        self.assertIn("P1", first["client_project"]["masters"]["project_by_id"])   # 확인은 실패해도 마스터는 읽고 시작
+        now[0] = 10
+        second = worker.get()   # 확인이 되면 한 번 다시 읽고
+        self.assertIsNot(second, first)
+        now[0] = 20
+        self.assertIs(worker.get(), second)   # 그 뒤로는 바뀔 때만
 
     def test_worker_keeps_masters_when_check_fails(self):
         now = [0.0]
@@ -808,6 +826,11 @@ class FastApiFlow(unittest.TestCase):
         first = worker.get()
         with patch("app.workers.master_signature", side_effect=RuntimeError("db down")):
             self.assertIs(worker.get(), first)
+
+    def _delete_test_masters(self):
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM master.change_log WHERE entity_key = 'P9002'")
+            conn.execute("DELETE FROM master.project WHERE project_id = 'P9002'")
 
     def test_approval_syncs_canonical_rds_tables_v6_alias_and_v8_duration(self):
         with self.db.transaction(write=False) as conn:
@@ -1123,3 +1146,16 @@ class FastApiFlow(unittest.TestCase):
             [("S0070", "하", 0, True, 1)],
         )
         self.assertEqual([(o["aggregate_id"], o["event_type"]) for o in outbox], [("V9998:S0070", "UPSERT")])
+
+
+@unittest.skipUnless(TestClient, "API 의존성이 필요합니다.")
+class MasterCheckInterval(unittest.TestCase):
+    def test_bad_values_fall_back_to_ten_seconds(self):
+        for text in ("", "  ", "abc", "0", "-1", "inf", "nan"):
+            with self.subTest(text=text), patch.dict(os.environ, {"JEVE_MASTER_CHECK_SECONDS": text}):
+                self.assertEqual(master_check_interval(), 10.0)
+        with patch.dict(os.environ, {"JEVE_MASTER_CHECK_SECONDS": "2.5"}):
+            self.assertEqual(master_check_interval(), 2.5)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JEVE_MASTER_CHECK_SECONDS", None)
+            self.assertEqual(master_check_interval(), 10.0)
