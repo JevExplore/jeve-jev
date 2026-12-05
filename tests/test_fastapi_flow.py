@@ -127,7 +127,7 @@ def _seed_test_masters(conn):
 
 def _reset_test_state(conn):
     conn.execute(
-        """TRUNCATE jev_api.outbox, jev_api.participations, jev_api.decision_log, jev_api.review_tasks,
+        """TRUNCATE jev_api.participations, jev_api.decision_log, jev_api.review_tasks,
                     jev_api.row_results, jev_api.row_jobs, jev_api.source_rows, jev_api.profiles
            RESTART IDENTITY CASCADE"""
     )
@@ -182,7 +182,20 @@ class FastApiFlow(unittest.TestCase):
         self.assertTrue(process_next(self.db, RESOURCES, ask_jev, "20261201"))
 
     def events(self, after=0):
-        return self.client.get("/normalization/outbox", params={"after": after}).json()["events"]
+        """ops.outbox의 참여 이벤트를 쓴 순서대로. event_id는 1부터 매긴 순번이라 after로 그 뒤만 본다 (#66)."""
+        with self.db.transaction(write=False) as conn:
+            rows = conn.execute(
+                """SELECT aggregate_id, event_type, payload FROM ops.outbox
+                   WHERE aggregate = 'participation' AND person_id = ANY(%s)
+                   ORDER BY created_at, CASE event_type WHEN 'DELETE' THEN 0 ELSE 1 END, aggregate_id""",
+                (list(TEST_PERSONS),),
+            ).fetchall()
+        events = [
+            {"event_id": number, "participation_id": row["aggregate_id"], "event_type": row["event_type"],
+             "payload": row["payload"]}
+            for number, row in enumerate(rows, start=1)
+        ]
+        return events[after:]
 
     def participations(self):
         return self.client.get(PARTICIPATIONS_PATH).json()["participations"]
@@ -344,23 +357,23 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(self.decide(card, action="approve", project_id="P1").status_code, 200)
         self.assertEqual(len(self.events()), 1)
 
-    def test_graph_batch_contains_both_events_when_participation_id_changes(self):
+    def test_outbox_has_both_events_when_participation_id_changes(self):
         self.submit(SECOND_ROW)
         self.process()
-        endpoint = "/normalization/outbox/batches"
-        first = self.client.get(endpoint, params={"limit": 1}).json()
-        self.assertEqual(first["batches"][0]["events"][0]["participation_id"], "V9999-002")
+        first, = self.events()
+        self.assertEqual(first["participation_id"], "V9999-002")
 
         self.submit(FIRST_ROW, SECOND_ROW)
         self.process()
-        merged = self.client.get(endpoint, params={"after": first["next_after"], "limit": 1}).json()
-        batch, = merged["batches"]
-        removed, inserted = batch["events"]
+        removed, inserted = self.events(first["event_id"])
         self.assertEqual((removed["event_type"], removed["participation_id"]), ("DELETE", "V9999-002"))
         self.assertEqual((inserted["event_type"], inserted["participation_id"]), ("UPSERT", "V9999-001"))
         self.assertEqual(inserted["payload"]["source_row_ids"], ["V9999-001", "V9999-002"])
-        replay = self.client.get(endpoint, params={"after": removed["event_id"], "limit": 1}).json()
-        self.assertEqual(replay, merged)
+
+    def test_legacy_outbox_api_is_removed(self):
+        """옛 jev_api.outbox 호환 API는 지웠다. GraphDB 전달 대기열은 ops.outbox 하나 (#66)."""
+        self.assertEqual(self.client.get("/normalization/outbox").status_code, 404)
+        self.assertEqual(self.client.get("/normalization/outbox/batches").status_code, 404)
 
     def test_evidence_uses_published_revision_until_new_raw_is_approved(self):
         path = "/normalization/rows/V9999-001/evidence/"
@@ -1089,3 +1102,30 @@ class FastApiFlow(unittest.TestCase):
             [("S0070", "하", 0, True, 1)],
         )
         self.assertEqual([(o["aggregate_id"], o["event_type"]) for o in outbox], [("V9998:S0070", "UPSERT")])
+
+
+@unittest.skipUnless(TestClient, "API 의존성이 필요합니다.")
+class SessionAsOfTest(unittest.TestCase):
+    """JEVE_AS_OF를 DB 접속 설정값 jeve.as_of로 넘김 (#66, jeve-server#139 V9 work.as_of_date)."""
+
+    def test_options_follow_jeve_as_of(self):
+        from app.db import session_options
+        with patch.dict(os.environ, {"JEVE_AS_OF": ""}):
+            self.assertEqual(session_options(), {})
+        with patch.dict(os.environ, {"JEVE_AS_OF": " 20261201 "}):
+            self.assertEqual(session_options(), {"options": "-c jeve.as_of=20261201"})
+        for bad in ("2026-12-01", "20261301", "2026120", "20261201 -c x=1"):
+            with patch.dict(os.environ, {"JEVE_AS_OF": bad}), self.assertRaises(ValueError):
+                session_options()
+
+    @unittest.skipUnless(PG_READY, "JEVE_TEST_DATABASE_URL이 필요합니다.")
+    def test_connections_carry_as_of(self):
+        with patch.dict(os.environ, {"JEVE_AS_OF": "20261201"}):
+            db = Database(TEST_DSN, min_size=1, max_size=1)
+        try:
+            with db.transaction(write=False) as conn:
+                row = conn.execute("SELECT current_setting('jeve.as_of', true) AS v, work.as_of_date() AS d").fetchone()
+            self.assertEqual(row["v"], "20261201")
+            self.assertEqual(str(row["d"]), "2026-12-01")  # 트리거가 쓰는 기준일
+        finally:
+            db.close()

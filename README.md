@@ -85,7 +85,6 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | `GET /dashboard/summary` | 관리자 홈 요약: 행 수(`rows`: 전체, 처리 중, 자동 확정, 검토 완료, 검토 대기), 칸 수(`cells`: 행 × 갈래 3칸 기준의 전체, 처리 중, 자동 확정, 검토 완료, 열린 카드 `pending`, 수정 요청 카드 `held`. `pending`은 `GET /reviews`의 `X-Total-Count`(열린 카드)와 같다. `rows.pending`은 열린 카드나 수정 요청 카드가 하나라도 있는 행 수라서 `cells.pending`과 대소가 정해져 있지 않다), 갈래별 대기 `pending_by_branch`(열린 카드와 수정 요청 카드를 합친 카드 수. 수정 요청이 없을 때만 `cells.pending`과 합이 같다), 확신도 구간(high 0.7 이상, medium 0.5~0.7, low), 가장 오래 기다린 일수, 최근 7일 승인 수(KST), 반복해서 걸린 표기 상위 `top`개 |
 | `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`). `source`·`action`·`actor`(복수 지정 시 OR), `since`(시간대 생략 시 KST), `q`·`q_actor` 필터 지원. 다음 페이지는 응답 `next_before`를 `before`로 |
 | `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
-| `GET /normalization/outbox/batches?after=0` | 기존 소비자 호환용 배치 조회(`jev_api.outbox`). 공용 RDS의 GraphDB 전달 대기열은 `ops.outbox`다. |
 | `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
 
 ### 2022년 경계로 증분 적재를 검증할 때
@@ -109,9 +108,9 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
 SKALA 클러스터 제약으로 SQS를 쓰지 않고, 워커(`jeve-jev-worker`)가 S3 원천 접두사를 주기 스캔하는 방식으로 운영한다(`k8s/deployment.yaml`).
 
 - **S3 주기 스캔 (`#63`, `#65`)**: `JEVE_S3_SCAN_ENABLED=true`, `JEVE_S3_SCAN_PREFIX=n_data/n_raw/`, `JEVE_S3_SCAN_INTERVAL_SECONDS=30`. 각 파일의 ETag를 `jev_api.profiles.source_version`과 비교해 신규·변경 파일만 접수하며, 5MB 초과 파일은 건너뛴다. 즉시 실행이 필요하면 `POST /normalization/s3/scan`을 호출한다. S3에서 프로필 파일 전체를 삭제해도 스캔은 이를 감지하지 않는다. 개별 이력을 삭제하려면 해당 이력을 뺀 프로필 JSON을 다시 업로드한다.
-- **기준일 고정 (`#65`)**: API·워커 모두 `JEVE_AS_OF=20261201`로 고정해 참여 중/예정 종료 판정 기준을 데이터 기준일과 일치시킨다.
+- **기준일 고정 (`#65`, `#66`)**: API·워커 모두 `JEVE_AS_OF=20261201`로 고정해 참여 중/예정 종료 판정 기준을 데이터 기준일과 일치시킨다. 같은 값을 DB 접속 설정값 `jeve.as_of`로도 넘겨서, server V9 `work.as_of_date()`를 쓰는 개월 수 트리거가 같은 기준일로 센다(jeve-server `APP_AS_OF`와 같은 값).
 - **내부 호출 토큰 (`#67`)**: API 서버(`app/main.py`)는 `JEVE_API_MODE=live`(기본값)에서 `INTERNAL_API_TOKEN`이 비어 있으면 기동을 거부한다(fail-fast). `/health`·`/ready` 외 모든 엔드포인트는 `X-Internal-Token`이 일치해야 하며, 다르면 `401`이다. 로컬 `demo` 모드에서만 토큰 없이 실행할 수 있다(워커는 토큰 대신 Jev 키를 사용한다).
-- **공용 RDS 동기화 (`#56`, `#59`, `#61`)**: `JEVE_SYNC_FINAL_RDS=true` 상태로 운영한다. 세 갈래가 확정되면 `final.participation`, `final.participation_segment`, `final.person_tech`(`HAS_SKILL` 숙련도)를 재계산하고 `ops.outbox`에 `UPSERT`/`DELETE` 이벤트를 같은 트랜잭션으로 적재한다. `jev_api.outbox`(`/normalization/outbox*`)는 구 호환용이며, `jeve-graphdb#31` 소비자가 `ops.outbox`로 전환된 뒤 제거한다.
+- **공용 RDS 동기화 (`#56`, `#59`, `#61`)**: `JEVE_SYNC_FINAL_RDS=true` 상태로 운영한다. 세 갈래가 확정되면 `final.participation`, `final.participation_segment`, `final.person_tech`(`HAS_SKILL` 숙련도)를 재계산하고 `ops.outbox`에 `UPSERT`/`DELETE` 이벤트를 같은 트랜잭션으로 적재한다. GraphDB 전달 대기열은 `ops.outbox` 하나다(`#66`에서 옛 `jev_api.outbox`와 `/normalization/outbox*` 제거). Neo4j 쪽 소비는 jeve-graphdb에서 한다.
 - **보안·상태 점검 (`#67`, `#68`)**: API·워커 모두 non-root UID `10001`(`HOME=/tmp`)과 k8s `securityContext`(`runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`)로 실행한다. 워커는 매 루프 `/tmp/jeve-worker-heartbeat`를 갱신해 `livenessProbe`로 멈춤을 감지한다.
 
 ### 테스트 및 PR CI

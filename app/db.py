@@ -1,4 +1,5 @@
 """PostgreSQL(RDS) storage for normalization jobs, dictionary rules, and approved participations."""
+import datetime
 import json
 import os
 from contextlib import contextmanager
@@ -90,18 +91,6 @@ CREATE TABLE IF NOT EXISTS jev_api.participations (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS participations_person_idx ON jev_api.participations(person_id, participation_id);
-
-CREATE TABLE IF NOT EXISTS jev_api.outbox (
-    event_id BIGSERIAL PRIMARY KEY,
-    batch_id BIGINT REFERENCES jev_api.outbox(event_id),
-    person_id TEXT NOT NULL REFERENCES jev_api.profiles(person_id),
-    participation_id TEXT NOT NULL,
-    event_type TEXT NOT NULL CHECK (event_type IN ('UPSERT', 'DELETE')),
-    payload TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (event_type = 'DELETE' OR payload IS NOT NULL)
-);
-CREATE INDEX IF NOT EXISTS outbox_batch_idx ON jev_api.outbox(batch_id, event_id);
 """
 
 
@@ -155,6 +144,24 @@ def dsn_from_env():
     return urlunsplit(("postgresql", f"{q_user}:{q_pass}@{host}:{port}", f"/{dbname}", urlencode(query), ""))
 
 
+def session_options():
+    """JEVE_AS_OF를 DB 접속 설정값 jeve.as_of로 넘긴다 (#66, jeve-server#139).
+
+    server V9 work.as_of_date()가 이 값을 읽어 참여 중 줄의 개월 수(트리거)를 jev 판정과 같은 기준일로 센다.
+    없으면 접속 옵션을 붙이지 않아 DB가 오늘(서울)을 쓴다. YYYYMMDD가 아니면 시작할 때 실패한다.
+    """
+    value = os.getenv("JEVE_AS_OF", "").strip()
+    if not value:
+        return {}
+    try:
+        if len(value) != 8 or not value.isdigit():
+            raise ValueError
+        datetime.datetime.strptime(value, "%Y%m%d")
+    except ValueError:
+        raise ValueError("JEVE_AS_OF는 YYYYMMDD 날짜여야 합니다: {!r}".format(value)) from None
+    return {"options": "-c jeve.as_of=" + value}
+
+
 class Database:
     def __init__(self, dsn, *, min_size=1, max_size=4):
         self.dsn = dsn
@@ -164,7 +171,7 @@ class Database:
             min_size=min_size,
             max_size=max_size,
             open=False,
-            kwargs={"row_factory": dict_row},
+            kwargs={"row_factory": dict_row, **session_options()},
         )
         self._opened = False
 

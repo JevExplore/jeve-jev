@@ -9,7 +9,7 @@ from jev_loop.participation import is_approved
 from app.db import LATEST_RULES_SQL, decode
 from app.schemas import IngestResult, JobStatus, ProfileSnapshot
 from app.services.normalization import ProfileRevisionConflict, SourceConflict, ingest_profile
-from app.services.publication import get_evidence, list_batches, list_events, list_participations
+from app.services.publication import get_evidence, list_participations
 
 router = APIRouter(prefix="/normalization", tags=["normalization"])
 
@@ -113,17 +113,6 @@ def get_approved_evidence(row_id: str, source_revision: int, request: Request):
 def get_participations(person_id: str, request: Request):
     return {"person_id": person_id,
             "participations": list_participations(request.app.state.db, person_id)}
-
-
-@router.get("/outbox")
-def get_outbox(request: Request, after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
-    events = list_events(request.app.state.db, after, limit)
-    return {"events": events, "next_after": events[-1]["event_id"] if events else after}
-
-
-@router.get("/outbox/batches")
-def get_outbox_batches(request: Request, after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200)):
-    return list_batches(request.app.state.db, after, limit)
 
 
 @router.get("/dictionary")
