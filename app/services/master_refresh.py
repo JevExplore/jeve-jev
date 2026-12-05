@@ -9,6 +9,7 @@
 """
 
 import logging
+import time
 
 from jev_loop.growth import jev_entries
 from jev_loop.participation import is_approved
@@ -28,6 +29,7 @@ ACTOR = "jev"
 MAX_ATTEMPTS = 3
 DEFAULT_LEASE_SECONDS = 600
 DEFAULT_RETRY_BACKOFF_SECONDS = 5
+LEASE_TOUCH_SECONDS = 60
 
 ACTIVE_JOB = """job.trigger_type = 'MASTER_CHANGE'
   AND (job.status = 'pending' OR (job.status = 'running' AND (job.lease_expires_at IS NULL OR job.lease_expires_at <= now())))"""
@@ -95,6 +97,10 @@ def claim_master_jobs(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
             return first["entity"], claimed
 
 
+class CardsFailed(RuntimeError):
+    """카드 몇 장이 오류로 다시 판정되지 못함. 나머지를 다 돈 뒤 작업을 재시도로 돌린다"""
+
+
 class LostJobs(RuntimeError):
     """임대가 끝나 다른 워커가 작업을 다시 잡음. 이 워커는 더 쓰지 않고 멈춘다"""
 
@@ -136,12 +142,14 @@ def _extend_lease(db, jobs, lease_seconds):
 
 
 def _open_cards(db, branch):
+    """판정에서 검토 항목이 나온 열린 카드만. 관리자가 자동 확정된 칸을 확인하려고 연 카드(POST /reviews)는 뺀다"""
     with db.transaction(write=False) as conn:
-        return conn.execute(
+        cards = conn.execute(
             """SELECT tasks.task_id, tasks.row_id, tasks.revision, tasks.decision_revision,
-                      source.person_id, source.raw, source.context
+                      source.person_id, source.raw, source.context, results.result
                  FROM jev_api.review_tasks AS tasks
                  JOIN jev_api.source_rows AS source USING (row_id, revision)
+                 JOIN jev_api.row_results AS results USING (row_id, revision)
                 WHERE tasks.branch = %s AND tasks.status = 'open' AND source.active = TRUE
                   AND NOT EXISTS (SELECT 1 FROM jev_api.review_tasks AS held
                                    WHERE held.row_id = tasks.row_id AND held.revision = tasks.revision
@@ -149,6 +157,7 @@ def _open_cards(db, branch):
                 ORDER BY tasks.task_id""",
             (branch,),
         ).fetchall()
+    return [card for card in cards if decode(card["result"])["branches"][branch].get("issues")]
 
 
 def _keeps_confirmed(branch, previous_card, new_card):
@@ -185,6 +194,8 @@ def _close_card(db, card, branch, new_card, resources, change_ids, jobs):
             return "skipped"
         result = decode(current["result"])
         previous_card = result["branches"][branch]
+        if not previous_card.get("issues"):
+            return "skipped"   # 그 사이 확정됐거나 관리자가 확인하려고 연 카드
         merged = _keeps_confirmed(branch, previous_card, new_card)
         if merged is None:
             return "kept"
@@ -232,21 +243,43 @@ def refresh_branch(db, branch, ask_jev, as_of, *, change_ids, jobs, strict_perio
     resources = load_resources_from_rds(db)   # 막 추가된 마스터가 들어가도록 여기서 새로 읽는다
     with db.transaction(write=False) as conn:
         effective = with_rules(conn, resources)
-    summary = {"checked": 0, "resolved": 0, "kept": 0, "skipped": 0}
+    summary = {"checked": 0, "resolved": 0, "kept": 0, "skipped": 0, "failed": 0}
+    last_touch = [time.monotonic()]
+
+    def touch(force=False):
+        # 기술 카드 한 장에 Jev를 여러 번 부를 수 있어서, 호출 사이에도 임대와 heartbeat를 갱신한다 (최대 1분에 한 번)
+        if force or time.monotonic() - last_touch[0] >= LEASE_TOUCH_SECONDS:
+            _extend_lease(db, jobs, lease_seconds)
+            if on_progress is not None:
+                on_progress()
+            last_touch[0] = time.monotonic()
+
+    def ask(state, questions):
+        touch()
+        return ask_jev(state, questions)
+
+    ask.served_model = getattr(ask_jev, "served_model", None)
     for card in _open_cards(db, branch):
         summary["checked"] += 1
-        result = normalize_project_row(
-            decode(card["raw"]), decode(card["context"]), effective, ask_jev,
-            branches=(branch,), as_of=as_of, strict_project_period=strict_period,
-        )
-        new_card = result["branches"][branch]
-        if new_card["issues"]:
-            summary["kept"] += 1
-        else:
-            summary[_close_card(db, card, branch, new_card, resources, change_ids, jobs)] += 1
-        _extend_lease(db, jobs, lease_seconds)
-        if on_progress is not None:
-            on_progress()
+        try:
+            result = normalize_project_row(
+                decode(card["raw"]), decode(card["context"]), effective, ask,
+                branches=(branch,), as_of=as_of, strict_project_period=strict_period,
+            )
+            new_card = result["branches"][branch]
+            if new_card["issues"]:
+                summary["kept"] += 1
+            else:
+                summary[_close_card(db, card, branch, new_card, resources, change_ids, jobs)] += 1
+        except LostJobs:
+            raise
+        except Exception:
+            # 카드 한 장의 오류로 뒤 카드가 밀리지 않게 넘어가고, 다 돈 뒤 작업을 재시도로 돌린다
+            LOGGER.exception("마스터 추가 재판정: 카드 %s 실패", card["task_id"])
+            summary["failed"] += 1
+        touch(force=True)
+    if summary["failed"]:
+        raise CardsFailed(summary)
     return summary
 
 
