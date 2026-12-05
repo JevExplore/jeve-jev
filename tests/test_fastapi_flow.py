@@ -668,7 +668,65 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual((future["changes"], future["next_before"], future["counts"]["all"]), ([], None, 0))
         past = self.client.get("/changes", params={"since": "2000-01-01T00:00:00"}).json()   # 시간대 없으면 KST
         self.assertEqual(past["counts"], counts)
-        self.assertEqual(self.client.get("/changes", params={"source": "master"}).status_code, 422)
+        self.assertEqual(self.client.get("/changes", params={"source": "nope"}).status_code, 422)
+
+    def test_changes_include_master_create(self):
+        # 관리자가 추가한 마스터(master.change_log의 applied create)만 처리 내역에 master 출처로 나온다 (#77)
+        self.submit(FIRST_ROW)
+        self.process()
+        admin = "11111111-1111-1111-1111-111111111111"
+        with self.db.transaction() as conn:
+            project_id, client_id, numeric_id, requested_id, updated_id = (conn.execute(
+                """INSERT INTO master.change_log
+                     (entity, entity_key, change, status, after_value, changed_by, changed_at, requested_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, now()) RETURNING change_id""",
+                values,
+            ).fetchone()["change_id"] for values in (
+                ("project", "P9001", "create", "applied", '{"name": "새 물류 시스템 구축"}', admin, "2026-12-05T10:00:00+09:00"),
+                ("client", "C9001", "create", "applied", '{"name": "주식회사 새고객", "display_name": "새고객"}', admin,
+                 "2026-12-05T10:05:00+09:00"),
+                ("client", "C9002", "create", "applied", '{"name": "숫자표시명고객", "display_name": 1}', admin,
+                 "2026-12-05T09:00:00+09:00"),
+                ("tech", None, "create", "requested", '{"name": "요청만 한 기술"}', None, None),
+                ("role", "R0003", "update", "applied", '{"name": "개발자"}', admin, "2026-12-05T10:10:00+09:00"),
+            ))
+        self.addCleanup(self._delete_master_changes, [project_id, client_id, numeric_id, requested_id, updated_id])
+
+        # 문자열이 아닌 표시명은 쓰지 않고 name으로. 검색(q)도 깨지지 않는다
+        self.assertEqual(self.client.get("/changes", params={"source": "review", "q": "검색"}).status_code, 200)
+        numeric = self.client.get("/changes", params={"q": "숫자표시명"}).json()["changes"]
+        self.assertEqual([(c["id"], c["target"]) for c in numeric], [(f"master:{numeric_id}", "숫자표시명고객")])
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM master.change_log WHERE change_id = %s", (numeric_id,))
+
+        everything = self.client.get("/changes", params={"limit": 200}).json()
+        masters = [c for c in everything["changes"] if c["source"] == "master"]
+        self.assertEqual(everything["counts"]["master"], 2)
+        self.assertEqual(everything["counts"]["all"], sum(everything["counts"][s] for s in ("review", "auto", "dictionary", "master")))
+        self.assertEqual([c["id"] for c in masters], [f"master:{client_id}", f"master:{project_id}"])   # 최신 순
+        client, project = masters
+        self.assertEqual((client["branch"], client["action"], client["target"], client["results"], client["actor"]),
+                         ("client_project", "master_create", "새고객", [{"id": "C9001", "name": "새고객"}], admin))
+        self.assertEqual((project["branch"], project["target"], project["results"]),
+                         ("client_project", "새 물류 시스템 구축", [{"id": "P9001", "name": "새 물류 시스템 구축"}]))
+        self.assertEqual((project["row_id"], project["person_id"], project["note"]), (None, None, None))
+        self.assertFalse({f"master:{requested_id}", f"master:{updated_id}"} & {c["id"] for c in everything["changes"]})
+
+        only = self.client.get("/changes", params={"source": "master", "limit": 1}).json()
+        self.assertEqual(only["changes"], [client])
+        rest = self.client.get("/changes", params={"source": "master", "before": only["next_before"]}).json()
+        self.assertEqual((rest["changes"], rest["next_before"]), ([project], None))
+        self.assertEqual(self.client.get("/changes", params={"action": "master_create"}).json()["counts"]["master"], 2)
+        self.assertEqual(self.client.get("/changes", params={"actor": admin}).json()["counts"]["master"], 2)
+        self.assertEqual([c["id"] for c in self.client.get("/changes", params={"q": "물류"}).json()["changes"]],
+                         [f"master:{project_id}"])
+        self.assertEqual(self.client.get("/changes", params={"q": "c9001"}).json()["counts"]["master"], 1)
+        later = self.client.get("/changes", params={"source": "master", "since": "2026-12-05T10:03:00"}).json()
+        self.assertEqual(later["changes"], [client])
+
+    def _delete_master_changes(self, change_ids):
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM master.change_log WHERE change_id = ANY(%s)", (change_ids,))
 
     def test_reviews_filter_by_branch_and_confidence(self):
         rows = [dict(FIRST_ROW, row_id=f"V9999-00{n}", role="영문 약칭 확인",

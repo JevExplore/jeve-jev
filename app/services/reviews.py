@@ -467,7 +467,8 @@ def _names(resources, branch, codes):
     return [{"id": code, "name": names.get(code)} for code in codes]
 
 
-CHANGE_SOURCES = ("review", "auto", "dictionary")
+CHANGE_SOURCES = ("review", "auto", "dictionary", "master")
+MASTER_BRANCH = {"client": "client_project", "project": "client_project", "tech": "tech", "role": "role"}
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 
@@ -490,7 +491,8 @@ def _matches_query(event, query, query_actors):
 
 def list_changes(db, get_resources, limit=50, before=None, *, sources=None, actions=None, actors=None,
                  since=None, query=None, query_actors=None):
-    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록·비활성화·막음(dictionary). 최신 순, before 커서로 이어 읽음.
+    """처리 내역: User2 결정(review), 자동 확정(auto), 사전 등록, 비활성화, 막음(dictionary), 관리자 마스터 추가(master).
+    최신 순, before 커서로 이어 읽음.
 
     조건(출처, 처리 유형, 처리자, 시작 시각, 검색어)을 먼저 걸고 그 결과 기준으로 next_before를 줌.
     counts는 출처 조건만 빼고 나머지 조건을 건 출처별 건수 (화면 탭 옆 숫자)
@@ -561,6 +563,27 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
                            "results": _names(resources, branch, [rule["item_id"]] if rule["item_id"] else []),
                            "actor": meta.get("actor") or rule["origin"], "row_id": meta.get("row_id"),
                            "person_id": None, "note": rule["block_reason"]})
+        for change in connection.execute(
+            """SELECT change_id, entity, entity_key, after_value, changed_by, changed_at
+                 FROM master.change_log
+                WHERE status = 'applied' AND change = 'create'"""
+        ).fetchall():
+            branch = MASTER_BRANCH.get(change["entity"])
+            if branch is None:
+                continue
+            after = change["after_value"] if isinstance(change["after_value"], dict) else {}
+            # 워커 리소스에는 새 마스터가 아직 없을 수 있어서 이름은 after_value에서 (고객사는 display_name이 화면 이름)
+            # jsonb라 문자열이 아닌 값도 들어올 수 있다. 문자열만 이름으로 쓴다 (검색의 casefold가 깨지지 않게)
+            name, display_name = after.get("name"), after.get("display_name")
+            if change["entity"] == "client" and isinstance(display_name, str) and display_name:
+                name = display_name
+            if not isinstance(name, str):
+                name = None
+            events.append({"id": f"master:{change['change_id']}", "at": _iso(change["changed_at"]), "branch": branch,
+                           "source": "master", "action": "master_create", "target": name,
+                           "results": [{"id": change["entity_key"], "name": name}],
+                           "actor": str(change["changed_by"]) if change["changed_by"] else None,
+                           "row_id": None, "person_id": None, "note": None})
     for event in events:
         event["cursor"] = f"{event['at']}|{event['id']}"
     if actions:
