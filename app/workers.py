@@ -163,6 +163,8 @@ SELECT (SELECT count(*) FROM master.change_log WHERE status = 'applied') AS chan
 
 def master_signature(db):
     with db.transaction(write=False) as connection:
+        # 잠금 등으로 오래 막히면 작업 처리까지 멈추니 짧게 끊고, 실패로 보고 이전 마스터로 계속 처리
+        connection.execute("SET LOCAL statement_timeout = '2s'")
         row = connection.execute(MASTER_SIGNATURE_SQL).fetchone()
     return tuple(row[key] for key in ("changes", "last_change", "domains", "clients", "programs", "projects", "techs", "roles"))
 
