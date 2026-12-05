@@ -269,6 +269,8 @@ def alias_pairs(branch, previous_card, card, decision):
 
 
 def decide(db, task_id, decision, get_resources):
+    # 마스터는 잠금을 잡기 전에 읽는다. 잠금을 쥔 채 커넥션을 하나 더 빌리면, 같은 사람 답변이 겹칠 때 풀이 바닥나 서로 기다린다
+    resources = get_resources() if decision["action"] != "changes_requested" else None
     with db.transaction() as connection:
         record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
         if record is None:
@@ -303,7 +305,6 @@ def decide(db, task_id, decision, get_resources):
             ).fetchone()
             if correction_pending:
                 raise ReviewConflict("이 이력에 원천 수정 요청이 있습니다. 작성자의 저장 이후 검토하세요.")
-            resources = get_resources()
             if branch == "client_project":
                 card = confirm_project(previous_card, result["common"], decision, resources[branch]["masters"])
             else:
