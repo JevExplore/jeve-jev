@@ -19,6 +19,7 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
     from app.rds_resources import load_resources_from_rds
     from app.s3_source import poll_sqs
     from app.services.normalization import ingest_profile
+    from app.services.master_refresh import claim_master_jobs, enqueue_master_refresh_jobs, process_next_master_refresh
     from app.workers import WorkerResources, api_mode, master_check_interval, claim_job, database_from_env, finish_job, process_next
 else:
     TestClient = None
@@ -884,6 +885,243 @@ class FastApiFlow(unittest.TestCase):
         first = worker.get()
         with patch("app.workers.master_signature", side_effect=RuntimeError("db down")):
             self.assertIs(worker.get(), first)
+
+    # ------------------------------------------------------------ #80 고객사, 기술 마스터 추가 시 그 갈래 카드 다시 판정
+    def _add_master(self, entity, key):
+        """마스터 행과 관리자 추가 기록. 정리는 테스트 상태를 지운 뒤 (참여가 새 고객사를 가리킬 수 있어서)"""
+        self.addCleanup(self._delete_refresh_masters)
+        with self.db.transaction() as conn:
+            if entity == "client":
+                conn.execute(
+                    """INSERT INTO master.client (client_id, name, display_name, abbr, domain_id)
+                       VALUES (%s, '뉴테크', '뉴테크', NULL, 'D1')""", (key,))
+            elif entity == "tech":
+                conn.execute("INSERT INTO master.tech (tech_id, name, category) VALUES (%s, 'Kotlin', '언어')", (key,))
+            conn.execute(
+                """INSERT INTO master.change_log (entity, entity_key, change, status, after_value, changed_at)
+                   VALUES (%s, %s, 'create', 'applied', '{"name": "새 마스터"}', now())""", (entity, key))
+
+    def _delete_refresh_masters(self):
+        with self.db.transaction() as conn:
+            _reset_test_state(conn)
+            conn.execute("""DELETE FROM ops.refresh_job WHERE change_id IN
+                            (SELECT change_id FROM master.change_log WHERE entity_key IN ('C9001', 'S9001', 'R9001'))""")
+            conn.execute("DELETE FROM master.change_log WHERE entity_key IN ('C9001', 'S9001', 'R9001')")
+            conn.execute("DELETE FROM master.client WHERE client_id = 'C9001'")
+            conn.execute("DELETE FROM master.tech WHERE tech_id = 'S9001'")
+
+    def test_client_master_create_closes_open_client_cards(self):
+        def jev(state, questions):
+            # 고객사 '뉴테크'가 보기에 있으면 고르고, 없으면 목록에 없음
+            if "client" in questions:
+                labels = [label for label in questions["client"]["criteria"] if label.endswith(" 뉴테크")]
+                choice = labels[0] if labels else "목록에 없음"
+                return {"client": {"choice": choice, "probabilities": {choice: 0.97}}}
+            return ask_jev(state, questions)
+
+        before_hire = dict(FIRST_ROW, client="뉴테크", period="20180101 - 20180630")
+        rows = (before_hire, dict(before_hire, row_id="V9999-002", period="20180701 - 20181231"),
+                dict(before_hire, row_id="V9999-003", period="20190101 - 20190630", role="영문 약칭 확인"))
+        self.submit(*rows)
+        for _ in rows:
+            self.assertTrue(process_next(self.db, RESOURCES, jev, "20261201"))
+        cards = self.client.get("/reviews").json()
+        self.assertEqual(sorted(card["branch"] for card in cards), ["client_project"] * 3 + ["role"])
+        role_card, = [card for card in cards if card["branch"] == "role"]
+
+        self._add_master("client", "C9001")
+        self._add_master("role", "R9001")   # 역할 추가는 대상이 아니다
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 0)
+        self.assertTrue(process_next_master_refresh(self.db, jev, "20261201"))
+        self.assertFalse(process_next_master_refresh(self.db, jev, "20261201"))
+
+        open_cards = self.client.get("/reviews").json()
+        self.assertEqual([(card["task_id"], card["decision_revision"]) for card in open_cards],
+                         [(role_card["task_id"], role_card["decision_revision"])])   # 다른 갈래 카드는 그대로
+        closed = self.client.get("/reviews", params={"status": "resolved"}).json()
+        self.assertEqual(len(closed), 3)
+        for card in closed:
+            self.assertEqual(card["last_decision"]["action"], "master_refresh")
+            self.assertEqual(card["card"]["client_id"], "C9001")
+            self.assertEqual(card["source_revision"], 1)   # 행 revision은 올리지 않는다
+        row = self.client.get("/normalization/rows/V9999-003").json()
+        self.assertEqual(row["result"]["branches"]["role"]["issues"][0]["target"], "영문 약칭 확인")
+        with self.db.transaction(write=False) as conn:
+            alias = conn.execute(
+                "SELECT client_id, origin FROM dictionary.rule_version WHERE entity_type = 'client' AND alias_key = '뉴테크'"
+            ).fetchone()
+            jobs = conn.execute(
+                "SELECT status FROM ops.refresh_job WHERE trigger_type = 'MASTER_CHANGE'").fetchall()
+        self.assertEqual((alias["client_id"], alias["origin"]), ("C9001", "jev"))   # Jev 0.95 이상이라 사전에도
+        self.assertEqual([job["status"] for job in jobs], ["done"])
+        changes = self.client.get("/changes", params={"action": "master_refresh"}).json()["changes"]
+        self.assertEqual(len(changes), 3)
+        everything = self.client.get("/changes", params={"limit": 200}).json()["changes"]
+        self.assertEqual([c for c in everything if c["action"] == "auto_confirm" and c["branch"] == "client_project"],
+                         [])   # 재판정으로 닫힌 칸을 자동 확정으로 한 번 더 세지 않는다
+
+    def test_tech_master_create_keeps_card_when_still_unsure(self):
+        self.submit(dict(FIRST_ROW, tech="코틀린 멀티플랫폼"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(card["branch"], "tech")
+        self._add_master("tech", "S9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertTrue(process_next_master_refresh(self.db, ask_jev, "20261201"))   # 이번에도 판단 불가
+        again, = self.client.get("/reviews").json()
+        self.assertEqual((again["task_id"], again["decision_revision"]), (card["task_id"], card["decision_revision"]))
+        self.assertIsNone(again["last_decision"])   # 보던 카드는 바뀌지 않는다
+        self.assertFalse(process_next_master_refresh(self.db, ask_jev, "20261201"))
+
+    def _tech_card_with_java(self):
+        self.submit(dict(FIRST_ROW, tech="Java, 코틀린 멀티플랫폼"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        self.assertEqual(card["branch"], "tech")
+        self.assertEqual([item["id"] for item in card["card"]["confirmed"]], ["S0041"])
+        self._add_master("tech", "S9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        return card
+
+    def _rejudged_tech(self, ids):
+        def fake(row, profile, resources, ask_jev, branches, **_):
+            confirmed = [{"id": item_id, "name": item_id, "prob": 0.97, "via": "jev"} for item_id in ids]
+            return {"row_id": row["row_id"], "common": {},
+                    "branches": {"tech": {"raw": row["tech"], "confirmed": confirmed, "issues": [], "dropped": []}}}
+        return patch("app.services.master_refresh.normalize_project_row", side_effect=fake)
+
+    def test_master_refresh_keeps_card_when_confirmed_tech_would_change(self):
+        card = self._tech_card_with_java()
+        with self._rejudged_tech(["S9001"]):   # 다시 판정에서 이미 확정된 Java가 빠짐
+            self.assertTrue(process_next_master_refresh(self.db, ask_jev, "20261201"))
+        again, = self.client.get("/reviews").json()
+        self.assertEqual((again["task_id"], again["decision_revision"]), (card["task_id"], card["decision_revision"]))
+
+    def test_master_refresh_keeps_previously_confirmed_tech(self):
+        card = self._tech_card_with_java()
+        with self._rejudged_tech(["S0041", "S9001"]):
+            self.assertTrue(process_next_master_refresh(self.db, ask_jev, "20261201"))
+        self.assertEqual(self.client.get("/reviews").json(), [])
+        tech = self.client.get("/normalization/rows/" + FIRST_ROW["row_id"]).json()["result"]["branches"]["tech"]
+        self.assertEqual([item["id"] for item in tech["confirmed"]], ["S0041", "S9001"])
+        self.assertEqual(tech["confirmed"][0], card["card"]["confirmed"][0])   # 처음 확정 그대로
+
+    def test_master_refresh_stops_when_another_worker_took_the_job(self):
+        def jev(state, questions):
+            if "client" in questions:
+                with self.db.transaction() as conn:   # 임대가 끝나 다른 워커가 다시 잡은 상황
+                    conn.execute("UPDATE ops.refresh_job SET attempt_count = attempt_count + 1 WHERE trigger_type = 'MASTER_CHANGE'")
+                labels = [label for label in questions["client"]["criteria"] if label.endswith(" 뉴테크")]
+                choice = labels[0] if labels else "목록에 없음"
+                return {"client": {"choice": choice, "probabilities": {choice: 0.97}}}
+            return ask_jev(state, questions)
+
+        self.submit(dict(FIRST_ROW, client="뉴테크", period="20180101 - 20180630"))
+        self.assertTrue(process_next(self.db, RESOURCES, jev, "20261201"))
+        card, = self.client.get("/reviews").json()
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertTrue(process_next_master_refresh(self.db, jev, "20261201"))
+        again, = self.client.get("/reviews").json()
+        self.assertEqual(again["decision_revision"], card["decision_revision"])   # 이전 워커는 쓰지 않는다
+        with self.db.transaction(write=False) as conn:
+            job = conn.execute("SELECT status FROM ops.refresh_job WHERE trigger_type = 'MASTER_CHANGE'").fetchone()
+        self.assertEqual(job["status"], "running")   # 새 워커 몫을 done으로 바꾸지 않는다
+
+    def _new_client_jev(self, fail_project=None):
+        def jev(state, questions):
+            if "client" in questions:
+                if fail_project and state.get("프로젝트명") == fail_project:
+                    raise RuntimeError("이 카드만 Jev 오류")
+                labels = [label for label in questions["client"]["criteria"] if label.endswith(" 뉴테크")]
+                choice = labels[0] if labels else "목록에 없음"
+                return {"client": {"choice": choice, "probabilities": {choice: 0.97}}}
+            return ask_jev(state, questions)
+        return jev
+
+    def _reopen(self, branch):
+        response = self.client.post("/reviews", json={"row_id": FIRST_ROW["row_id"], "source_revision": 1, "branch": branch})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_master_refresh_leaves_card_opened_by_admin(self):
+        self.submit(FIRST_ROW)
+        self.process()
+        card = self._reopen("client_project")   # 자동 확정된 칸을 관리자가 확인하려고 연 카드
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertTrue(process_next_master_refresh(self.db, self._new_client_jev(), "20261201"))
+        again, = self.client.get("/reviews").json()
+        self.assertEqual((again["task_id"], again["decision_revision"]), (card["task_id"], card["decision_revision"]))
+        self.assertEqual(again["card"]["project_id"], "P1")
+
+    def test_master_refresh_goes_on_after_one_card_fails(self):
+        jev = self._new_client_jev(fail_project="실패할 이력")
+        self.submit(dict(FIRST_ROW, client="뉴테크", period="20180101 - 20180630", project_name="실패할 이력"),
+                    dict(FIRST_ROW, row_id="V9999-002", client="뉴테크", period="20180701 - 20181231"))
+        self.assertTrue(process_next(self.db, RESOURCES, self._new_client_jev(), "20261201"))
+        self.assertTrue(process_next(self.db, RESOURCES, self._new_client_jev(), "20261201"))
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertTrue(process_next_master_refresh(self.db, jev, "20261201", retry_backoff_seconds=0))
+        still, = self.client.get("/reviews").json()
+        self.assertEqual(still["row_id"], FIRST_ROW["row_id"])   # 실패한 카드만 남고 뒤 카드는 닫힘
+        with self.db.transaction(write=False) as conn:
+            job = conn.execute("SELECT status, attempt_count FROM ops.refresh_job WHERE trigger_type = 'MASTER_CHANGE'").fetchone()
+        self.assertEqual((job["status"], job["attempt_count"]), ("running", 1))   # 재시도로 돌림
+
+    def test_changes_keep_auto_confirm_of_card_opened_by_admin(self):
+        self.submit(FIRST_ROW)
+        self.process()
+        card = self._reopen("client_project")
+        self.assertEqual(self.decide(card, action="approve", project_id="P2").status_code, 200)
+        changes = self.client.get("/changes", params={"limit": 200}).json()["changes"]
+        auto, = [c for c in changes if c["action"] == "auto_confirm" and c["branch"] == "client_project"]
+        self.assertIn("P1", [item["id"] for item in auto["results"]])   # 처음 자동 확정 그대로
+        review, = [c for c in changes if c["action"] == "approve"]
+        self.assertIn("P2", [item["id"] for item in review["results"]])
+
+    def test_second_worker_waits_while_same_kind_is_running(self):
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        self.assertIsNotNone(claim_master_jobs(self.db))   # 워커 A
+        self._add_master("tech", "S9001")
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO master.change_log (entity, entity_key, change, status, changed_at)
+                   VALUES ('client', 'R9001', 'create', 'applied', now())""")   # 고객사 추가가 하나 더
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 2)
+        entity, jobs = claim_master_jobs(self.db)   # 워커 B는 기술만 잡는다
+        self.assertEqual((entity, len(jobs)), ("tech", 1))
+        self.assertIsNone(claim_master_jobs(self.db))
+
+    def test_master_refresh_skips_card_answered_meanwhile(self):
+        def jev(state, questions):
+            if "client" in questions:
+                labels = [label for label in questions["client"]["criteria"] if label.endswith(" 뉴테크")]
+                choice = labels[0] if labels else "목록에 없음"
+                return {"client": {"choice": choice, "probabilities": {choice: 0.97}}}
+            return ask_jev(state, questions)
+
+        self.submit(dict(FIRST_ROW, client="뉴테크", period="20180101 - 20180630"))
+        self.assertTrue(process_next(self.db, RESOURCES, jev, "20261201"))
+        card, = self.client.get("/reviews").json()
+        self._add_master("client", "C9001")
+        self.assertEqual(enqueue_master_refresh_jobs(self.db), 1)
+        original = jev
+
+        def answer_first(state, questions):
+            # 다시 판정하는 사이 User2가 먼저 답한 경우
+            if "client" in questions and not getattr(answer_first, "done", False):
+                answer_first.done = True
+                self.assertEqual(self.decide(card, action="approve", client_id="C9", pre_hire=True).status_code, 200)
+            return original(state, questions)
+
+        self.assertTrue(process_next_master_refresh(self.db, answer_first, "20261201"))
+        resolved, = self.client.get("/reviews", params={"status": "resolved"}).json()
+        self.assertEqual(resolved["last_decision"]["action"], "approve")
+        self.assertEqual(resolved["card"]["client_id"], "C9")   # User2 답이 남는다
 
     def _delete_test_masters(self):
         with self.db.transaction() as conn:

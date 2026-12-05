@@ -269,10 +269,15 @@ def alias_pairs(branch, previous_card, card, decision):
 
 
 def decide(db, task_id, decision, get_resources):
+    # 마스터는 잠금을 잡기 전에 읽는다. 잠금을 쥔 채 커넥션을 하나 더 빌리면, 같은 사람 답변이 겹칠 때 풀이 바닥나 서로 기다린다
+    resources = get_resources() if decision["action"] != "changes_requested" else None
     with db.transaction() as connection:
         record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
         if record is None:
             raise ReviewNotFound("검토 카드를 찾을 수 없습니다.")
+        # 같은 행의 다른 카드 답변, 마스터 추가 재판정(#80)과 결과를 덮어쓰지 않게 사람 단위로 잠그고 다시 읽는다
+        connection.execute("SELECT 1 FROM jev_api.profiles WHERE person_id = %s FOR UPDATE", (record["person_id"],))
+        record = connection.execute(REVIEW_QUERY + "WHERE tasks.task_id = %s", (task_id,)).fetchone()
         if not record["active"] or record["status"] == "superseded":
             raise ReviewConflict("원천 이력이 수정됐습니다. 최신 검토 카드를 열어주세요.")
         if record["decision_revision"] != decision["decision_revision"]:
@@ -300,7 +305,6 @@ def decide(db, task_id, decision, get_resources):
             ).fetchone()
             if correction_pending:
                 raise ReviewConflict("이 이력에 원천 수정 요청이 있습니다. 작성자의 저장 이후 검토하세요.")
-            resources = get_resources()
             if branch == "client_project":
                 card = confirm_project(previous_card, result["common"], decision, resources[branch]["masters"])
             else:
@@ -499,15 +503,22 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
     """
     resources = get_resources()
     events = []
-    with db.transaction(write=False) as connection:
+    # 칸마다 첫 결정의 이전 카드. 검토 항목이 있었으면 카드로 확정된 칸이라 자동 확정으로 세지 않고,
+    # 없었으면(관리자가 자동 확정된 칸을 확인하려고 연 카드) 그때의 자동 확정을 그대로 보인다
+    first_previous = {}
+    # 결정 이력과 판정 결과를 같은 시점으로 읽는다 (그 사이 들어온 결정이 섞이지 않게)
+    with db.transaction(write=False, snapshot=True) as connection:
         for log in connection.execute(
             """SELECT log.decision_id, log.action, log.actor, log.detail, log.created_at, tasks.branch, tasks.row_id,
-                      source.person_id
+                      tasks.revision, source.person_id
                FROM jev_api.decision_log AS log
                JOIN jev_api.review_tasks AS tasks USING (task_id)
-               JOIN jev_api.source_rows AS source ON source.row_id = tasks.row_id AND source.revision = tasks.revision"""
+               JOIN jev_api.source_rows AS source ON source.row_id = tasks.row_id AND source.revision = tasks.revision
+               ORDER BY log.decision_id"""
         ).fetchall():
             detail = decode(log["detail"])
+            if log["action"] != "changes_requested":
+                first_previous.setdefault((log["row_id"], log["revision"], log["branch"]), detail.get("previous_card") or {})
             codes = detail.get("item_ids") or [code for code in (detail.get("project_id"), detail.get("client_id")) if code]
             previous = detail.get("previous_card") or {}
             events.append({"id": f"review:{log['decision_id']}", "at": _iso(log["created_at"]), "branch": log["branch"],
@@ -516,14 +527,14 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
                            "results": _names(resources, log["branch"], codes), "actor": log["actor"],
                            "row_id": log["row_id"], "person_id": log["person_id"], "note": detail.get("note")})
         for row in connection.execute(
-            """SELECT results.row_id, results.person_id, results.result, results.created_at
+            """SELECT results.row_id, results.revision, results.person_id, results.result, results.created_at
                FROM jev_api.row_results AS results
                JOIN jev_api.source_rows AS source USING (row_id, revision)
                WHERE source.active = TRUE AND results.created_at IS NOT NULL"""
         ).fetchall():
             result = decode(row["result"])
             for branch in BRANCHES:
-                card = result["branches"].get(branch)
+                card = first_previous.get((row["row_id"], row["revision"], branch), result["branches"].get(branch))
                 if not card or card.get("issues"):
                     continue
                 if branch == "client_project":

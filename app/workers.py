@@ -18,6 +18,7 @@ from jev_loop.run import quiet_dry_run
 
 from app.db import Database, decode, dsn_from_env, encode, register_alias, with_rules
 from app.rds_resources import load_resources_from_rds
+from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
 from app.services.refresh import process_next_refresh_job
@@ -191,7 +192,8 @@ class WorkerResources:
     """워커가 쓰는 마스터와 사전. 마스터가 바뀌면 다시 읽는다 (#76).
 
     확인은 interval초에 한 번만 한다 (마스터 전체를 다시 읽는 건 바뀌었을 때만).
-    이미 검토로 간 행은 다시 판정하지 않는다. 카드 답변 API는 요청마다 마스터를 새로 읽어서 새 마스터를 바로 고를 수 있다
+    이미 검토로 간 행은 고객사, 기술 마스터 추가 때만 그 갈래 카드를 다시 판정한다 (#80, app/services/master_refresh.py).
+    카드 답변 API는 요청마다 마스터를 새로 읽어서 새 마스터를 바로 고를 수 있다
     """
 
     def __init__(self, db, *, interval=None, clock=time.monotonic):
@@ -245,6 +247,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
     s3_client = make_s3_client() if scan_enabled else None
     failed_versions = {}
     next_scan_at = 0.0
+    next_master_enqueue_at = 0.0
     if scan_enabled:
         LOGGER.info(
             "S3 원천 자동 스캔 활성화: s3://%s/%s (주기 %d초)",
@@ -268,7 +271,17 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 except Exception:
                     LOGGER.exception("S3 원천 자동 스캔 실패")
                 next_scan_at = time.monotonic() + scan_cfg["interval_seconds"]
+            # dry-run은 Jev 답이 모두 판단 불가라 작업만 소진하니 마스터 추가 재판정을 하지 않는다
+            if not dry_run and time.monotonic() >= next_master_enqueue_at:
+                try:
+                    enqueue_master_refresh_jobs(db)
+                except Exception:
+                    LOGGER.exception("마스터 추가 재판정 작업 만들기 실패")
+                next_master_enqueue_at = time.monotonic() + resources.interval
             if process_next_refresh_job(db):
+                continue
+            if not dry_run and process_next_master_refresh(db, ask_jev, as_of, strict_period=strict_period,
+                                                           on_progress=touch_heartbeat):
                 continue
             if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue
