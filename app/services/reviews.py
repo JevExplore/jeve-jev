@@ -573,7 +573,12 @@ def list_changes(db, get_resources, limit=50, before=None, *, sources=None, acti
                 continue
             after = change["after_value"] if isinstance(change["after_value"], dict) else {}
             # 워커 리소스에는 새 마스터가 아직 없을 수 있어서 이름은 after_value에서 (고객사는 display_name이 화면 이름)
-            name = (after.get("display_name") if change["entity"] == "client" else None) or after.get("name")
+            # jsonb라 문자열이 아닌 값도 들어올 수 있다. 문자열만 이름으로 쓴다 (검색의 casefold가 깨지지 않게)
+            name, display_name = after.get("name"), after.get("display_name")
+            if change["entity"] == "client" and isinstance(display_name, str) and display_name:
+                name = display_name
+            if not isinstance(name, str):
+                name = None
             events.append({"id": f"master:{change['change_id']}", "at": _iso(change["changed_at"]), "branch": branch,
                            "source": "master", "action": "master_create", "target": name,
                            "results": [{"id": change["entity_key"], "name": name}],

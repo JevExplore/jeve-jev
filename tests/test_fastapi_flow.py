@@ -141,10 +141,6 @@ def _reset_test_state(conn):
     conn.execute('DELETE FROM source."row" WHERE person_id = ANY(%s)', (list(TEST_PERSONS),))
     conn.execute("DELETE FROM ops.outbox WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute("DELETE FROM identity.person WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
-    conn.execute(
-        """DELETE FROM master.change_log c
-           WHERE NOT EXISTS (SELECT 1 FROM ops.refresh_job j WHERE j.change_id = c.change_id)"""
-    )
     conn.execute("DELETE FROM dictionary.rule_version WHERE origin <> 'baseline'")
     conn.execute(
         """DELETE FROM dictionary.rule r
@@ -680,7 +676,7 @@ class FastApiFlow(unittest.TestCase):
         self.process()
         admin = "11111111-1111-1111-1111-111111111111"
         with self.db.transaction() as conn:
-            project_id, client_id, requested_id, updated_id = (conn.execute(
+            project_id, client_id, numeric_id, requested_id, updated_id = (conn.execute(
                 """INSERT INTO master.change_log
                      (entity, entity_key, change, status, after_value, changed_by, changed_at, requested_at)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, now()) RETURNING change_id""",
@@ -689,9 +685,19 @@ class FastApiFlow(unittest.TestCase):
                 ("project", "P9001", "create", "applied", '{"name": "새 물류 시스템 구축"}', admin, "2026-12-05T10:00:00+09:00"),
                 ("client", "C9001", "create", "applied", '{"name": "주식회사 새고객", "display_name": "새고객"}', admin,
                  "2026-12-05T10:05:00+09:00"),
+                ("client", "C9002", "create", "applied", '{"name": "숫자표시명고객", "display_name": 1}', admin,
+                 "2026-12-05T09:00:00+09:00"),
                 ("tech", None, "create", "requested", '{"name": "요청만 한 기술"}', None, None),
                 ("role", "R0003", "update", "applied", '{"name": "개발자"}', admin, "2026-12-05T10:10:00+09:00"),
             ))
+        self.addCleanup(self._delete_master_changes, [project_id, client_id, numeric_id, requested_id, updated_id])
+
+        # 문자열이 아닌 표시명은 쓰지 않고 name으로. 검색(q)도 깨지지 않는다
+        self.assertEqual(self.client.get("/changes", params={"source": "review", "q": "검색"}).status_code, 200)
+        numeric = self.client.get("/changes", params={"q": "숫자표시명"}).json()["changes"]
+        self.assertEqual([(c["id"], c["target"]) for c in numeric], [(f"master:{numeric_id}", "숫자표시명고객")])
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM master.change_log WHERE change_id = %s", (numeric_id,))
 
         everything = self.client.get("/changes", params={"limit": 200}).json()
         masters = [c for c in everything["changes"] if c["source"] == "master"]
@@ -717,6 +723,10 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(self.client.get("/changes", params={"q": "c9001"}).json()["counts"]["master"], 1)
         later = self.client.get("/changes", params={"source": "master", "since": "2026-12-05T10:03:00"}).json()
         self.assertEqual(later["changes"], [client])
+
+    def _delete_master_changes(self, change_ids):
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM master.change_log WHERE change_id = ANY(%s)", (change_ids,))
 
     def test_reviews_filter_by_branch_and_confidence(self):
         rows = [dict(FIRST_ROW, row_id=f"V9999-00{n}", role="영문 약칭 확인",
