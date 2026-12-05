@@ -30,11 +30,6 @@ MAX_ATTEMPTS = 3
 DEFAULT_LEASE_SECONDS = 600
 DEFAULT_RETRY_BACKOFF_SECONDS = 5
 LEASE_TOUCH_SECONDS = 60
-DEFAULT_SLICE_CARDS = 20
-
-# 워커가 쓰는 마스터에 고객사, 기술 추가가 몇 건 들어갔는지. 판정을 저장할 때 이 값이 바뀌었으면 다시 판정한다
-MASTER_GENERATION_SQL = """SELECT count(*) AS generation FROM master.change_log
- WHERE status = 'applied' AND change = 'create' AND entity IN ('client', 'tech')"""
 
 # 잡을 수 있는 작업: 대기 중이거나 임대가 끝난 것. 같은 종류를 다른 워커가 돌고 있으면 그 워커가 끝낸 뒤에
 ACTIVE_JOB = """job.trigger_type = 'MASTER_CHANGE'
@@ -43,10 +38,6 @@ ACTIVE_JOB = """job.trigger_type = 'MASTER_CHANGE'
                     JOIN master.change_log AS other_log USING (change_id)
                    WHERE other.trigger_type = 'MASTER_CHANGE' AND other_log.entity = log.entity
                      AND other.status = 'running' AND other.lease_expires_at > clock_timestamp())"""
-
-
-def master_generation(conn):
-    return conn.execute(MASTER_GENERATION_SQL).fetchone()["generation"]
 
 
 def enqueue_master_refresh_jobs(db):
@@ -70,7 +61,7 @@ def enqueue_master_refresh_jobs(db):
 def claim_master_jobs(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
     """가장 오래된 작업의 종류(client 또는 tech)로 밀린 작업을 모두 잡는다. (entity, [{job_id, change_id, attempt}]) 또는 None"""
     with db.transaction() as conn:
-        # 워커가 여럿이면 같은 종류 작업을 나눠 잡아 같은 카드에 Jev를 두 번 부를 수 있어서 한 번에 하나씩 잡는다
+        # 워커가 여럿이면 같은 종류 작업을 나눠 잡아 같은 User2 대기에 Jev를 두 번 부를 수 있어서 한 번에 하나씩 잡는다
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('master_refresh:claim'))")
         while True:
             first = conn.execute(
@@ -157,11 +148,8 @@ def _extend_lease(db, jobs, lease_seconds):
         _update_owned(conn, jobs, "lease_expires_at = now() + make_interval(secs => %s)", (lease_seconds,))
 
 
-def _open_cards(db, branch, after=0, limit=None):
-    """task_id가 after보다 큰 User2 대기 카드 limit장. (카드, 마지막 task_id, 끝까지 봤는지)
-
-    판정에서 검토 항목이 나온 카드만 돌린다. 관리자가 자동 확정된 칸을 확인하려고 연 카드(POST /reviews)는 뺀다
-    """
+def _open_cards(db, branch):
+    """판정에서 검토 항목이 나온 열린 카드만. 관리자가 자동 확정된 칸을 확인하려고 연 카드(POST /reviews)는 뺀다"""
     with db.transaction(write=False) as conn:
         cards = conn.execute(
             """SELECT tasks.task_id, tasks.row_id, tasks.revision, tasks.decision_revision,
@@ -169,17 +157,14 @@ def _open_cards(db, branch, after=0, limit=None):
                  FROM jev_api.review_tasks AS tasks
                  JOIN jev_api.source_rows AS source USING (row_id, revision)
                  JOIN jev_api.row_results AS results USING (row_id, revision)
-                WHERE tasks.branch = %s AND tasks.status = 'open' AND source.active = TRUE AND tasks.task_id > %s
+                WHERE tasks.branch = %s AND tasks.status = 'open' AND source.active = TRUE
                   AND NOT EXISTS (SELECT 1 FROM jev_api.review_tasks AS held
                                    WHERE held.row_id = tasks.row_id AND held.revision = tasks.revision
                                      AND held.status = 'changes_requested')
-                ORDER BY tasks.task_id
-                LIMIT %s""",
-            (branch, after, limit),
+                ORDER BY tasks.task_id""",
+            (branch,),
         ).fetchall()
-    last = cards[-1]["task_id"] if cards else after
-    finished = limit is None or len(cards) < limit
-    return [card for card in cards if decode(card["result"])["branches"][branch].get("issues")], last, finished
+    return [card for card in cards if decode(card["result"])["branches"][branch].get("issues")]
 
 
 def _keeps_confirmed(branch, previous_card, new_card):
@@ -256,111 +241,83 @@ def _close_card(db, card, branch, new_card, resources, change_ids, jobs):
     return "resolved"
 
 
-class MasterRefresher:
-    """워커 루프에서 User2 대기 카드를 max_cards장씩 다시 판정한다 (None이면 한 번에 전부).
+def refresh_branch(db, branch, ask_jev, as_of, *, change_ids, jobs, strict_period=False,
+                   lease_seconds=DEFAULT_LEASE_SECONDS, on_progress=None):
+    """갈래의 열린 카드를 새 마스터로 다시 판정한다. {checked, resolved, kept, skipped}
 
-    한 번에 다 돌면 그동안 S3 스캔과 새 행 판정이 밀려서, 몇 장씩 돌고 루프로 돌아간다.
-    잡은 작업과 어디까지 돌았는지는 이 객체가 들고 있고, 임대는 조각마다 늘린다.
-    on_progress는 Jev 호출 사이와 카드마다 부른다 (워커 heartbeat)
+    on_progress는 카드 한 장마다 부른다 (워커 heartbeat. 처음 배포 때처럼 카드가 많으면 오래 걸려서)
     """
+    resources = load_resources_from_rds(db)   # 막 추가된 마스터가 들어가도록 여기서 새로 읽는다
+    with db.transaction(write=False) as conn:
+        effective = with_rules(conn, resources)
+    summary = {"checked": 0, "resolved": 0, "kept": 0, "skipped": 0, "failed": 0}
+    last_touch = [time.monotonic()]
 
-    def __init__(self, db, ask_jev, as_of, *, strict_period=False, max_cards=DEFAULT_SLICE_CARDS,
-                 lease_seconds=DEFAULT_LEASE_SECONDS, retry_backoff_seconds=DEFAULT_RETRY_BACKOFF_SECONDS,
-                 on_progress=None):
-        self.db, self.ask_jev, self.as_of = db, ask_jev, as_of
-        self.strict_period, self.max_cards = strict_period, max_cards
-        self.lease_seconds, self.retry_backoff_seconds = lease_seconds, retry_backoff_seconds
-        self.on_progress = on_progress
-        self.current = None
+    def touch(force=False):
+        # 기술 카드 한 장에 Jev를 여러 번 부를 수 있어서, 호출 사이에도 임대와 heartbeat를 갱신한다 (최대 1분에 한 번)
+        if force or time.monotonic() - last_touch[0] >= LEASE_TOUCH_SECONDS:
+            _extend_lease(db, jobs, lease_seconds)
+            if on_progress is not None:
+                on_progress()
+            last_touch[0] = time.monotonic()
 
-    def step(self):
-        """작업이 있으면 카드 한 조각을 처리하고 True. 없으면 False"""
-        if self.current is None:
-            claimed = claim_master_jobs(self.db, lease_seconds=self.lease_seconds)
-            if claimed is None:
-                return False
-            entity, jobs = claimed
-            resources = load_resources_from_rds(self.db)   # 막 추가된 마스터가 들어가도록 여기서 새로 읽는다
-            with self.db.transaction(write=False) as conn:
-                effective = with_rules(conn, resources)
-            self.current = {"branch": REFRESH_BRANCH[entity], "jobs": jobs, "after": 0,
-                            "resources": resources, "effective": effective,
-                            "change_ids": [str(job["change_id"]) for job in jobs],
-                            "summary": {"checked": 0, "resolved": 0, "kept": 0, "skipped": 0, "failed": 0}}
-        current = self.current
+    def ask(state, questions):
+        touch()
+        answers = ask_jev(state, questions)
+        ask.served_model = getattr(ask_jev, "served_model", None)   # 실제 응답한 모델 버전
+        return answers
+
+    ask.served_model = getattr(ask_jev, "served_model", None)
+    for card in _open_cards(db, branch):
+        summary["checked"] += 1
         try:
-            finished = self._slice(current)
-            if not finished:
-                return True
-            if current["summary"]["failed"]:
-                raise CardsFailed(current["summary"])
-            with self.db.transaction() as conn:
-                _update_owned(conn, current["jobs"], "status = 'done', lease_expires_at = NULL")
-            LOGGER.info("마스터 추가 %d건으로 %s 카드 다시 판정: %s", len(current["jobs"]), current["branch"],
-                        current["summary"])
+            result = normalize_project_row(
+                decode(card["raw"]), decode(card["context"]), effective, ask,
+                branches=(branch,), as_of=as_of, strict_project_period=strict_period,
+            )
+            new_card = result["branches"][branch]
+            if new_card["issues"]:
+                summary["kept"] += 1
+            else:
+                summary[_close_card(db, card, branch, new_card, resources, change_ids, jobs)] += 1
         except LostJobs:
-            LOGGER.warning("마스터 추가 재판정 %s: 임대가 끝나 다른 워커가 이어받음. 이 워커는 멈춤", current["branch"])
+            raise
         except Exception:
-            LOGGER.exception("마스터 추가 재판정 실패 (%s, 작업 %d건)", current["branch"], len(current["jobs"]))
-            with self.db.transaction() as conn:
-                _update_owned(
-                    conn, current["jobs"],
-                    """status = CASE WHEN job.attempt_count >= %s THEN 'failed' ELSE 'running' END,
-                       lease_expires_at = CASE WHEN job.attempt_count >= %s THEN NULL
-                                               ELSE now() + make_interval(secs => %s) END""",
-                    (MAX_ATTEMPTS, MAX_ATTEMPTS, self.retry_backoff_seconds),
-                )
-        self.current = None
-        return True
-
-    def _slice(self, current):
-        """다음 카드 몇 장. 마지막 카드까지 돌았으면 True"""
-        db, branch, jobs, summary = self.db, current["branch"], current["jobs"], current["summary"]
-        last_touch = [time.monotonic()]
-
-        def touch(force=False):
-            # 기술 카드 한 장에 Jev를 여러 번 부를 수 있어서, 호출 사이에도 임대와 heartbeat를 갱신한다 (최대 1분에 한 번)
-            if force or time.monotonic() - last_touch[0] >= LEASE_TOUCH_SECONDS:
-                _extend_lease(db, jobs, self.lease_seconds)
-                if self.on_progress is not None:
-                    self.on_progress()
-                last_touch[0] = time.monotonic()
-
-        def ask(state, questions):
-            touch()
-            answers = self.ask_jev(state, questions)
-            ask.served_model = getattr(self.ask_jev, "served_model", None)   # 실제 응답한 모델 버전
-            return answers
-
-        ask.served_model = getattr(self.ask_jev, "served_model", None)
-        cards, current["after"], finished = _open_cards(db, branch, current["after"], self.max_cards)
-        for card in cards:
-            summary["checked"] += 1
-            try:
-                result = normalize_project_row(
-                    decode(card["raw"]), decode(card["context"]), current["effective"], ask,
-                    branches=(branch,), as_of=self.as_of, strict_project_period=self.strict_period,
-                )
-                new_card = result["branches"][branch]
-                if new_card["issues"]:
-                    summary["kept"] += 1
-                else:
-                    summary[_close_card(db, card, branch, new_card, current["resources"], current["change_ids"],
-                                        jobs)] += 1
-            except LostJobs:
-                raise
-            except Exception:
-                # 카드 한 장의 오류로 뒤 카드가 밀리지 않게 넘어가고, 다 돈 뒤 작업을 재시도로 돌린다
-                LOGGER.exception("마스터 추가 재판정: 카드 %s 실패", card["task_id"])
-                summary["failed"] += 1
-            touch(force=True)
-        touch(force=True)   # 조각 사이 루프가 다른 일을 하는 동안에도 임대가 남게
-        return finished
+            # 카드 한 장의 오류로 뒤 카드가 밀리지 않게 넘어가고, 다 돈 뒤 작업을 재시도로 돌린다
+            LOGGER.exception("마스터 추가 재판정: 카드 %s 실패", card["task_id"])
+            summary["failed"] += 1
+        touch(force=True)
+    if summary["failed"]:
+        raise CardsFailed(summary)
+    return summary
 
 
 def process_next_master_refresh(db, ask_jev, as_of, *, strict_period=False, lease_seconds=DEFAULT_LEASE_SECONDS,
                                 retry_backoff_seconds=DEFAULT_RETRY_BACKOFF_SECONDS, on_progress=None):
-    """밀린 작업이 있으면 한 종류(고객사 또는 기술)의 User2 대기 카드를 한 번에 전부 다시 판정한다. 처리했으면 True"""
-    return MasterRefresher(db, ask_jev, as_of, strict_period=strict_period, max_cards=None,
-                           lease_seconds=lease_seconds, retry_backoff_seconds=retry_backoff_seconds,
-                           on_progress=on_progress).step()
+    """밀린 작업이 있으면 한 종류(고객사 또는 기술)를 처리한다. 처리했으면 True. 작업은 enqueue_master_refresh_jobs가 만든다"""
+    claimed = claim_master_jobs(db, lease_seconds=lease_seconds)
+    if claimed is None:
+        return False
+    entity, jobs = claimed
+    branch = REFRESH_BRANCH[entity]
+    try:
+        summary = refresh_branch(
+            db, branch, ask_jev, as_of, change_ids=[str(job["change_id"]) for job in jobs], jobs=jobs,
+            strict_period=strict_period, lease_seconds=lease_seconds, on_progress=on_progress,
+        )
+        with db.transaction() as conn:
+            _update_owned(conn, jobs, "status = 'done', lease_expires_at = NULL")
+        LOGGER.info("마스터 추가 %d건으로 %s 카드 다시 판정: %s", len(jobs), branch, summary)
+    except LostJobs:
+        LOGGER.warning("마스터 추가 재판정 %s: 임대가 끝나 다른 워커가 이어받음. 이 워커는 멈춤", branch)
+    except Exception:
+        LOGGER.exception("마스터 추가 재판정 실패 (%s, 작업 %d건)", branch, len(jobs))
+        with db.transaction() as conn:
+            _update_owned(
+                conn, jobs,
+                """status = CASE WHEN job.attempt_count >= %s THEN 'failed' ELSE 'running' END,
+                   lease_expires_at = CASE WHEN job.attempt_count >= %s THEN NULL
+                                           ELSE now() + make_interval(secs => %s) END""",
+                (MAX_ATTEMPTS, MAX_ATTEMPTS, retry_backoff_seconds),
+            )
+    return True
