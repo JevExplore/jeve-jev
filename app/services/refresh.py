@@ -7,7 +7,7 @@ import logging
 
 from app.db import LATEST_RULES_SQL, decode
 from app.services.rds_sync import sync_source_row
-from jev_loop.data import clean_text, lookup_key
+from jev_loop.data import clean_text, is_blank, lookup_key
 from jev_loop.field_pipeline import split_clean_pieces
 
 LOGGER = logging.getLogger(__name__)
@@ -20,47 +20,45 @@ RAW_FIELD_FOR_ENTITY = {"client": "client", "tech": "tech", "role": "role"}
 
 
 def _raw_matches_alias(raw_obj, entity_type, alias_key):
-    """정규화기가 사전을 실제로 조회하는 표기만 맞춘다 (칸 전체, 기술·역할은 split_clean_pieces 조각)."""
+    """정규화기가 사전을 실제로 조회하는 표기만 맞춘다.
+    고객사는 원문 고객사 칸 전체, 기술·역할은 칸 전체와 split_clean_pieces 조각 (resolve_client, normalize_field와 같은 기준)."""
     field = RAW_FIELD_FOR_ENTITY.get(entity_type)
     if not field or not isinstance(raw_obj, dict):
         return False
     value = raw_obj.get(field)
-    if not isinstance(value, str) or not value.strip():
+    if is_blank(value):
         return False
+    if entity_type == "client":
+        return lookup_key(value) == alias_key
     cleaned = clean_text(value)
     if not cleaned:
         return False
     if lookup_key(cleaned) == alias_key:
         return True
-    if entity_type in ("tech", "role"):
-        return any(lookup_key(piece) == alias_key for piece in (split_clean_pieces(cleaned) or ()))
-    return False
+    return any(lookup_key(piece) == alias_key for piece in (split_clean_pieces(cleaned) or ()))
 
 
 def _issue_matches_alias(result_obj, entity_type, branch, alias_key):
-    if not isinstance(result_obj, dict):
+    """검토 이슈의 표기가 별칭과 같은지. 고객사는 이슈 표기(CLIENT_BLANK에는 프로젝트명이 들어감)가 아니라
+    원문 고객사 칸으로만 판단하므로 여기서는 보지 않는다."""
+    if entity_type == "client" or not isinstance(result_obj, dict):
         return False
     card = (result_obj.get("branches") or {}).get(branch)
     if not isinstance(card, dict):
         return False
     for issue in card.get("issues") or []:
-        if not isinstance(issue, dict):
-            continue
-        # 고객사·프로젝트는 한 갈래를 같이 써서, 고객사 별칭은 고객사 칸 이슈에만 맞춘다
-        if entity_type == "client" and issue.get("field") != "client":
-            continue
-        target = issue.get("target")
+        target = issue.get("target") if isinstance(issue, dict) else None
         if isinstance(target, str) and target.strip() and lookup_key(clean_text(target)) == alias_key:
             return True
     return False
 
 
-def _active_tech_aliases(conn):
-    """RDS 최신 기술 별칭(활성)의 표기키 -> 기술 코드. 정규화기가 칸 전체에 먼저 적용하는 사전."""
+def _active_aliases(conn, kind):
+    """RDS 최신 활성 별칭의 표기키 -> 코드. 정규화기가 칸 전체에 먼저 적용하는 사전."""
     return {
         r["alias_key"]: r["item_id"]
         for r in conn.execute(LATEST_RULES_SQL).fetchall()
-        if r["kind"] == "tech" and r["status"] == "active" and r["item_id"]
+        if r["kind"] == kind and r["status"] == "active" and r["item_id"]
     }
 
 
@@ -173,7 +171,7 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only
                 ORDER BY sr.person_id, sr.row_id"""
         ).fetchall()
 
-    tech_aliases = _active_tech_aliases(conn) if open_cards_only and entity_type == "tech" else {}
+    whole_aliases = _active_aliases(conn, entity_type) if open_cards_only and entity_type in ("tech", "role") else {}
     matched = []
     for row in rows:
         if row["row_id"] in already_handled:
@@ -184,10 +182,10 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only
             card = ((result_obj or {}).get("branches") or {}).get(branch)
             if not isinstance(card, dict) or not card.get("issues"):
                 continue
-            # 기술 칸 전체가 단일 기술 별칭이면 정규화기는 그 코드만 남긴다. 같은 승인에서 칸 전체 표기와
-            # 조각 표기를 함께 등록해도 이미 확정된 다른 기술 코드가 사라지지 않게 건너뜀
-            raw_tech = raw_obj.get("tech") if isinstance(raw_obj, dict) else None
-            whole_id = tech_aliases.get(lookup_key(clean_text(raw_tech))) if isinstance(raw_tech, str) else None
+            # 칸 전체가 단일 별칭이면 정규화기는 그 코드만 남긴다. 같은 승인에서 칸 전체 표기와 조각 표기를 함께
+            # 등록해도 이미 확정된 다른 코드가 사라지지 않게 건너뜀 (기술·역할)
+            raw_text = raw_obj.get(RAW_FIELD_FOR_ENTITY[entity_type]) if isinstance(raw_obj, dict) else None
+            whole_id = whole_aliases.get(lookup_key(clean_text(raw_text))) if isinstance(raw_text, str) else None
             if whole_id and any(item.get("id") != whole_id for item in (card.get("confirmed") or [])):
                 continue
         if _raw_matches_alias(raw_obj, entity_type, alias_key) or _issue_matches_alias(result_obj, entity_type, branch, alias_key):

@@ -32,6 +32,7 @@ if PG_READY:
         process_next_refresh_job,
     )
     from app.workers import process_next
+    from jev_loop.data import lookup_key
     from tests.test_jev_loop_project_row import RESOURCES
 
 
@@ -110,12 +111,17 @@ class RefreshJobFlow(unittest.TestCase):
         self.assertFalse(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "oracle"))
         self.assertTrue(_raw_matches_alias({"client": "뉴테크"}, "client", "뉴테크"))
 
-    def test_client_alias_ignores_project_issue_with_same_text(self):
-        """고객사와 프로젝트는 한 갈래를 써서, 고객사 별칭은 프로젝트 칸 이슈 표기에는 맞지 않는다."""
-        result = {"branches": {"client_project": {"issues": [{"field": "project", "target": "뉴테크"}]}}}
-        self.assertFalse(_issue_matches_alias(result, "client", "client_project", "뉴테크"))
-        result["branches"]["client_project"]["issues"].append({"field": "client", "target": "뉴테크"})
-        self.assertTrue(_issue_matches_alias(result, "client", "client_project", "뉴테크"))
+    def test_client_alias_matches_raw_client_only(self):
+        """고객사 사전은 원문 고객사 칸 전체로만 조회된다. 이슈 표기(CLIENT_BLANK의 프로젝트명 등)와 HTML 풀기는 보지 않는다."""
+        blank = {"branches": {"client_project": {"issues": [
+            {"field": "client", "reason": "CLIENT_BLANK", "target": "뉴테크"}]}}}
+        self.assertFalse(_issue_matches_alias(blank, "client", "client_project", "뉴테크"))
+        self.assertFalse(_raw_matches_alias({"client": "", "project_name": "뉴테크"}, "client", "뉴테크"))
+        self.assertTrue(_raw_matches_alias({"client": "회사 &amp; 파트너스"}, "client", lookup_key("회사 &amp; 파트너스")))
+        self.assertFalse(_raw_matches_alias({"client": "회사 &amp; 파트너스"}, "client", lookup_key("회사 & 파트너스")))
+        # 기술·역할은 이슈 표기도 후보로 봄
+        tech = {"branches": {"tech": {"issues": [{"target": "오라클DB"}]}}}
+        self.assertTrue(_issue_matches_alias(tech, "tech", "tech", "오라클db"))
 
     def test_alias_add_and_deactivate_refresh_requeues_only_affected_rows(self):
         pending_row = dict(FIRST_ROW, row_id="V9999-001", tech="오라클DB")
@@ -346,6 +352,40 @@ class RefreshJobFlow(unittest.TestCase):
                 branch="tech",
             )
         self.assertEqual((queued, owned), (0, True))
+
+    def test_whole_field_role_alias_skips_card_with_other_confirmed_role(self):
+        """역할 칸 전체('PM, 개발')를 단일 코드(R0003)로 등록해도 PM이 확정된 열린 카드는 건너뛴다 (기술과 같은 규칙)."""
+        row_a = dict(FIRST_ROW, row_id="V9999-001", role="PM, 개발")
+        row_b = dict(FIRST_ROW, row_id="V9999-002", role="PM, 개발")
+        self.assertEqual(self.client.put(PROFILE_PATH, json=profile(row_a, row_b)).status_code, 202)
+        rds_resources = load_resources_from_rds(self.db)
+        self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
+        self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
+
+        open_roles = {c["row_id"]: c for c in self.client.get("/reviews").json() if c["branch"] == "role"}
+        confirmed_ids = [item["id"] for item in open_roles["V9999-001"]["card"]["confirmed"]]
+        self.assertIn("R0001", confirmed_ids)
+
+        r = self.client.post(
+            f"/reviews/{open_roles['V9999-001']['task_id']}/decision",
+            json={
+                "action": "approve",
+                "actor": "admin1",
+                "decision_revision": open_roles["V9999-001"]["decision_revision"],
+                "item_ids": [*confirmed_ids, "R0003"],
+                "register_alias": True,
+                "aliases": [{"text": "PM, 개발", "item_id": "R0003"}],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        while process_next_refresh_job(self.db):
+            pass
+
+        with self.db.transaction(write=False) as conn:
+            rev_b = conn.execute(
+                "SELECT revision FROM jev_api.source_rows WHERE row_id = 'V9999-002' AND active = TRUE"
+            ).fetchone()["revision"]
+        self.assertEqual(rev_b, 1)
 
     def test_whole_field_tech_alias_skips_card_with_other_confirmed_tech(self):
         """기술 칸 전체('Java, 오라클DB')를 단일 코드(S0070)로 등록해도 Java가 확정된 열린 카드는 건너뛴다."""
