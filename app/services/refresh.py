@@ -4,11 +4,11 @@
 """
 
 import logging
-import re
 
-from app.db import decode
+from app.db import LATEST_RULES_SQL, decode
 from app.services.rds_sync import sync_source_row
 from jev_loop.data import clean_text, lookup_key
+from jev_loop.field_pipeline import split_clean_pieces
 
 LOGGER = logging.getLogger(__name__)
 
@@ -17,13 +17,10 @@ DEFAULT_LEASE_SECONDS = 600
 DEFAULT_RETRY_BACKOFF_SECONDS = 5
 BRANCH_FOR_ENTITY = {"client": "client_project", "tech": "tech", "role": "role"}
 RAW_FIELD_FOR_ENTITY = {"client": "client", "tech": "tech", "role": "role"}
-# field_pipeline.CLEAN_SEPARATOR(", |/ |;") 포함: "CI/CD/ Oracle"에서 "CI/CD"를 보존하며 분리
-CLEAN_SEP_RE = re.compile(r",\s*|/\s+|;\s*|\n+")
-PIECE_SPLIT_RE = re.compile(r"(?:,\s*|;\s*|\s+/\s+|\n+)")
-TOKEN_SPLIT_RE = re.compile(r"[,/;\n]+")
 
 
 def _raw_matches_alias(raw_obj, entity_type, alias_key):
+    """정규화기가 사전을 실제로 조회하는 표기만 맞춘다 (칸 전체, 기술·역할은 split_clean_pieces 조각)."""
     field = RAW_FIELD_FOR_ENTITY.get(entity_type)
     if not field or not isinstance(raw_obj, dict):
         return False
@@ -36,24 +33,35 @@ def _raw_matches_alias(raw_obj, entity_type, alias_key):
     if lookup_key(cleaned) == alias_key:
         return True
     if entity_type in ("tech", "role"):
-        for splitter in (CLEAN_SEP_RE, PIECE_SPLIT_RE, TOKEN_SPLIT_RE):
-            for part in splitter.split(cleaned):
-                if part.strip() and lookup_key(part) == alias_key:
-                    return True
+        return any(lookup_key(piece) == alias_key for piece in (split_clean_pieces(cleaned) or ()))
     return False
 
 
-def _issue_matches_alias(result_obj, branch, alias_key):
+def _issue_matches_alias(result_obj, entity_type, branch, alias_key):
     if not isinstance(result_obj, dict):
         return False
     card = (result_obj.get("branches") or {}).get(branch)
     if not isinstance(card, dict):
         return False
     for issue in card.get("issues") or []:
-        target = issue.get("target") if isinstance(issue, dict) else None
+        if not isinstance(issue, dict):
+            continue
+        # 고객사·프로젝트는 한 갈래를 같이 써서, 고객사 별칭은 고객사 칸 이슈에만 맞춘다
+        if entity_type == "client" and issue.get("field") != "client":
+            continue
+        target = issue.get("target")
         if isinstance(target, str) and target.strip() and lookup_key(clean_text(target)) == alias_key:
             return True
     return False
+
+
+def _active_tech_aliases(conn):
+    """RDS 최신 기술 별칭(활성)의 표기키 -> 기술 코드. 정규화기가 칸 전체에 먼저 적용하는 사전."""
+    return {
+        r["alias_key"]: r["item_id"]
+        for r in conn.execute(LATEST_RULES_SQL).fetchall()
+        if r["kind"] == "tech" and r["status"] == "active" and r["item_id"]
+    }
 
 
 def claim_refresh_job(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
@@ -133,7 +141,7 @@ def _has_eligible_review_card(conn, row_id, revision, branch):
     return isinstance(card, dict) and bool(card.get("issues"))
 
 
-def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only=False, target_tech_id=None):
+def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only=False):
     branch = BRANCH_FOR_ENTITY[entity_type]
     already_handled = {
         r["row_id"]
@@ -165,6 +173,7 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only
                 ORDER BY sr.person_id, sr.row_id"""
         ).fetchall()
 
+    tech_aliases = _active_tech_aliases(conn) if open_cards_only and entity_type == "tech" else {}
     matched = []
     for row in rows:
         if row["row_id"] in already_handled:
@@ -175,17 +184,13 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only
             card = ((result_obj or {}).get("branches") or {}).get(branch)
             if not isinstance(card, dict) or not card.get("issues"):
                 continue
-            # 기술 칸 전체를 단일 별칭으로 등록한 경우, 기존에 확정된 다른 기술 코드가 사라지지 않게 건너뜀
+            # 기술 칸 전체가 단일 기술 별칭이면 정규화기는 그 코드만 남긴다. 같은 승인에서 칸 전체 표기와
+            # 조각 표기를 함께 등록해도 이미 확정된 다른 기술 코드가 사라지지 않게 건너뜀
             raw_tech = raw_obj.get("tech") if isinstance(raw_obj, dict) else None
-            if (
-                entity_type == "tech"
-                and target_tech_id is not None
-                and isinstance(raw_tech, str)
-                and lookup_key(clean_text(raw_tech)) == alias_key
-                and any(item.get("id") != target_tech_id for item in (card.get("confirmed") or []))
-            ):
+            whole_id = tech_aliases.get(lookup_key(clean_text(raw_tech))) if isinstance(raw_tech, str) else None
+            if whole_id and any(item.get("id") != whole_id for item in (card.get("confirmed") or [])):
                 continue
-        if _raw_matches_alias(raw_obj, entity_type, alias_key) or _issue_matches_alias(result_obj, branch, alias_key):
+        if _raw_matches_alias(raw_obj, entity_type, alias_key) or _issue_matches_alias(result_obj, entity_type, branch, alias_key):
             matched.append(row)
     return matched
 
@@ -341,7 +346,6 @@ def process_next_refresh_job(
                         entity_type=rule["entity_type"],
                         alias_key=rule["alias_key"],
                         open_cards_only=from_review,
-                        target_tech_id=rule["tech_id"],
                     )
 
         by_person = {}

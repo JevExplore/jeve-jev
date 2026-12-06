@@ -26,6 +26,7 @@ if PG_READY:
     from app.rds_resources import load_resources_from_rds
     from app.services.refresh import (
         MAX_ATTEMPTS,
+        _issue_matches_alias,
         _raw_matches_alias,
         _requeue_person_rows,
         process_next_refresh_job,
@@ -99,11 +100,22 @@ class RefreshJobFlow(unittest.TestCase):
             self._created_job_ids.append(job_id)
         return rule_id, job_id
 
-    def test_clean_separator_matches_slash_space_composite_alias(self):
-        """field_pipeline의 CLEAN_SEPARATOR('/ ') 기준으로 'CI/CD/ Oracle'에서 'ci/cd'를 매칭한다."""
-        self.assertTrue(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "ci/cd"))
-        self.assertTrue(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "oracle"))
+    def test_alias_matches_only_what_normalizer_looks_up(self):
+        """정규화기가 사전을 조회하는 표기(칸 전체, 구분자가 ', ' '/ ' ';'뿐인 조각)만 맞춘다."""
+        self.assertTrue(_raw_matches_alias({"tech": "Java, Oracle"}, "tech", "oracle"))
+        self.assertTrue(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "ci/cd/ oracle"))
         self.assertFalse(_raw_matches_alias({"tech": "Java, Spring"}, "tech", "oracle"))
+        # 붙은 '/'가 있으면 원문 전체를 한 번에 판정해서 조각 별칭은 조회되지 않음
+        self.assertFalse(_raw_matches_alias({"tech": "CI/CD; 오라클DB"}, "tech", "cd"))
+        self.assertFalse(_raw_matches_alias({"tech": "CI/CD/ Oracle"}, "tech", "oracle"))
+        self.assertTrue(_raw_matches_alias({"client": "뉴테크"}, "client", "뉴테크"))
+
+    def test_client_alias_ignores_project_issue_with_same_text(self):
+        """고객사와 프로젝트는 한 갈래를 써서, 고객사 별칭은 프로젝트 칸 이슈 표기에는 맞지 않는다."""
+        result = {"branches": {"client_project": {"issues": [{"field": "project", "target": "뉴테크"}]}}}
+        self.assertFalse(_issue_matches_alias(result, "client", "client_project", "뉴테크"))
+        result["branches"]["client_project"]["issues"].append({"field": "client", "target": "뉴테크"})
+        self.assertTrue(_issue_matches_alias(result, "client", "client_project", "뉴테크"))
 
     def test_alias_add_and_deactivate_refresh_requeues_only_affected_rows(self):
         pending_row = dict(FIRST_ROW, row_id="V9999-001", tech="오라클DB")
@@ -357,11 +369,17 @@ class RefreshJobFlow(unittest.TestCase):
                 "decision_revision": open_cards["V9999-001"]["decision_revision"],
                 "item_ids": [*confirmed_ids, "S0070"],
                 "register_alias": True,
-                "aliases": [{"text": "Java, 오라클DB", "item_id": "S0070"}],
+                "aliases": [
+                    {"text": "Java, 오라클DB", "item_id": "S0070"},
+                    {"text": "오라클DB", "item_id": "S0070"},
+                ],
             },
         )
         self.assertEqual(r.status_code, 200)
+        # 같은 승인으로 만든 작업을 모두 처리. 조각 표기 작업도 칸 전체 별칭이 있는 카드를 재큐잉하지 않아야 함
         self.assertTrue(process_next_refresh_job(self.db))
+        while process_next_refresh_job(self.db):
+            pass
 
         with self.db.transaction(write=False) as conn:
             rev_b = conn.execute(
