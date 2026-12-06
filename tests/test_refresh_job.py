@@ -301,3 +301,72 @@ class RefreshJobFlow(unittest.TestCase):
         self.assertTrue(process_next(self.db, load_resources_from_rds(self.db), ask_jev, "20261201"))
         self.assertEqual(self.client.get("/reviews").json(), [])
 
+    def test_open_cards_only_requeue_skips_card_approved_after_selection(self):
+        """후보 선정 뒤 _requeue_person_rows 실행 전에 수동 승인된 카드는 잠금 아래에서 재확인해 건너뛴다."""
+        row_a = dict(FIRST_ROW, row_id="V9999-001", tech="오라클DB")
+        self.assertEqual(self.client.put(PROFILE_PATH, json=profile(row_a)).status_code, 202)
+        self.assertTrue(process_next(self.db, load_resources_from_rds(self.db), ask_jev, "20261201"))
+        card = self.client.get("/reviews").json()[0]
+
+        # 후보 선정 이후 검토자가 먼저 승인
+        r = self.client.post(
+            f"/reviews/{card['task_id']}/decision",
+            json={
+                "action": "approve",
+                "actor": "admin1",
+                "decision_revision": card["decision_revision"],
+                "item_ids": ["S0070"],
+                "register_alias": False,
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+
+        _, job_id = self._insert_alias_and_refresh_job("tech", "tech_id", "오라클db", "오라클DB", "S0070")
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE ops.refresh_job SET status = 'running', attempt_count = 1 WHERE job_id = %s", (job_id,))
+            queued, owned = _requeue_person_rows(
+                conn,
+                job_id=job_id,
+                attempt_count=1,
+                person_id=PERSON_ID,
+                candidate_revisions={"V9999-001": 1},
+                open_cards_only=True,
+                branch="tech",
+            )
+        self.assertEqual((queued, owned), (0, True))
+
+    def test_whole_field_tech_alias_skips_card_with_other_confirmed_tech(self):
+        """기술 칸 전체('Java, 오라클DB')를 단일 코드(S0070)로 등록해도 Java가 확정된 열린 카드는 건너뛴다."""
+        row_a = dict(FIRST_ROW, row_id="V9999-001", tech="Java, 오라클DB")
+        row_b = dict(FIRST_ROW, row_id="V9999-002", tech="Java, 오라클DB")
+        self.assertEqual(self.client.put(PROFILE_PATH, json=profile(row_a, row_b)).status_code, 202)
+        rds_resources = load_resources_from_rds(self.db)
+        self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
+        self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
+
+        open_cards = {c["row_id"]: c for c in self.client.get("/reviews").json()}
+        confirmed_ids = [item["id"] for item in open_cards["V9999-001"]["card"]["confirmed"]]
+        self.assertTrue(confirmed_ids)
+
+        # 칸 전체 표기("Java, 오라클DB")를 S0070 별칭으로 등록
+        r = self.client.post(
+            f"/reviews/{open_cards['V9999-001']['task_id']}/decision",
+            json={
+                "action": "approve",
+                "actor": "admin1",
+                "decision_revision": open_cards["V9999-001"]["decision_revision"],
+                "item_ids": [*confirmed_ids, "S0070"],
+                "register_alias": True,
+                "aliases": [{"text": "Java, 오라클DB", "item_id": "S0070"}],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(process_next_refresh_job(self.db))
+
+        with self.db.transaction(write=False) as conn:
+            rev_b = conn.execute(
+                "SELECT revision FROM jev_api.source_rows WHERE row_id = 'V9999-002' AND active = TRUE"
+            ).fetchone()["revision"]
+        self.assertEqual(rev_b, 1)
+
+

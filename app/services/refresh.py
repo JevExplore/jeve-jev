@@ -92,7 +92,48 @@ def claim_refresh_job(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
             return dict(job, attempt_count=next_attempt)
 
 
-def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only=False):
+ELIGIBLE_REVIEW_FILTER_SQL = """
+EXISTS (
+    SELECT 1 FROM jev_api.review_tasks rt
+     WHERE rt.row_id = sr.row_id AND rt.revision = sr.revision
+       AND rt.branch = %s AND rt.status = 'open'
+)
+AND NOT EXISTS (
+    SELECT 1 FROM jev_api.review_tasks other
+     WHERE other.row_id = sr.row_id AND other.revision = sr.revision
+       AND (
+           other.status = 'changes_requested'
+           OR (
+               other.status = 'resolved'
+               AND EXISTS (
+                   SELECT 1 FROM jev_api.decision_log d
+                    WHERE d.task_id = other.task_id AND d.action = 'approve'
+               )
+           )
+       )
+)
+"""
+
+
+def _has_eligible_review_card(conn, row_id, revision, branch):
+    """잠금 아래에서 대상 행이 여전히 열린 검토 카드(issues 존재)이고 수동 승인·수정 요청이 없는지 확인한다."""
+    row = conn.execute(
+        f"""SELECT rr.result
+              FROM jev_api.source_rows sr
+              JOIN jev_api.row_results rr
+                ON rr.row_id = sr.row_id AND rr.revision = sr.revision
+             WHERE sr.row_id = %s AND sr.revision = %s AND sr.active = TRUE
+               AND {ELIGIBLE_REVIEW_FILTER_SQL}""",
+        (row_id, revision, branch),
+    ).fetchone()
+    if row is None:
+        return False
+    result_obj = decode(row["result"]) if row["result"] else None
+    card = ((result_obj or {}).get("branches") or {}).get(branch)
+    return isinstance(card, dict) and bool(card.get("issues"))
+
+
+def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only=False, target_tech_id=None):
     branch = BRANCH_FOR_ENTITY[entity_type]
     already_handled = {
         r["row_id"]
@@ -103,23 +144,14 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only
     }
     if open_cards_only:
         rows = conn.execute(
-            """SELECT sr.row_id, sr.revision, sr.person_id, sr.raw, sr.context,
-                      sr.source_key, sr.source_version, rr.result
-                 FROM jev_api.source_rows sr
-                 JOIN jev_api.row_results rr
-                   ON rr.row_id = sr.row_id AND rr.revision = sr.revision
-                WHERE sr.active = TRUE
-                  AND EXISTS (
-                      SELECT 1 FROM jev_api.review_tasks rt
-                       WHERE rt.row_id = sr.row_id AND rt.revision = sr.revision
-                         AND rt.branch = %s AND rt.status = 'open'
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM jev_api.review_tasks other
-                       WHERE other.row_id = sr.row_id AND other.revision = sr.revision
-                         AND other.status IN ('changes_requested', 'resolved')
-                  )
-                ORDER BY sr.person_id, sr.row_id""",
+            f"""SELECT sr.row_id, sr.revision, sr.person_id, sr.raw, sr.context,
+                       sr.source_key, sr.source_version, rr.result
+                  FROM jev_api.source_rows sr
+                  JOIN jev_api.row_results rr
+                    ON rr.row_id = sr.row_id AND rr.revision = sr.revision
+                 WHERE sr.active = TRUE
+                   AND {ELIGIBLE_REVIEW_FILTER_SQL}
+                 ORDER BY sr.person_id, sr.row_id""",
             (branch,),
         ).fetchall()
     else:
@@ -143,12 +175,31 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only
             card = ((result_obj or {}).get("branches") or {}).get(branch)
             if not isinstance(card, dict) or not card.get("issues"):
                 continue
+            # 기술 칸 전체를 단일 별칭으로 등록한 경우, 기존에 확정된 다른 기술 코드가 사라지지 않게 건너뜀
+            raw_tech = raw_obj.get("tech") if isinstance(raw_obj, dict) else None
+            if (
+                entity_type == "tech"
+                and target_tech_id is not None
+                and isinstance(raw_tech, str)
+                and lookup_key(clean_text(raw_tech)) == alias_key
+                and any(item.get("id") != target_tech_id for item in (card.get("confirmed") or []))
+            ):
+                continue
         if _raw_matches_alias(raw_obj, entity_type, alias_key) or _issue_matches_alias(result_obj, branch, alias_key):
             matched.append(row)
     return matched
 
 
-def _requeue_person_rows(conn, *, job_id, attempt_count, person_id, candidate_revisions):
+def _requeue_person_rows(
+    conn,
+    *,
+    job_id,
+    attempt_count,
+    person_id,
+    candidate_revisions,
+    open_cards_only=False,
+    branch=None,
+):
     """한 사람의 영향 행들을 잠금 아래 새 revision으로 승격해 재판정 큐에 넣는다."""
     # lease 만료로 다른 워커가 이 작업을 재선점했으면 아무것도 수정하지 않고 중단
     owned = conn.execute(
@@ -179,6 +230,8 @@ def _requeue_person_rows(conn, *, job_id, attempt_count, person_id, candidate_re
             (row_id,),
         ).fetchone()
         if current is None or int(current["revision"]) != expected_rev:
+            continue
+        if open_cards_only and branch and not _has_eligible_review_card(conn, row_id, expected_rev, branch):
             continue
         prev_rev = int(current["revision"])
         new_rev = prev_rev + 1
@@ -257,11 +310,13 @@ def process_next_refresh_job(
     job_id = job["job_id"]
     attempt_count = job["attempt_count"]
     try:
+        from_review = False
+        target_branch = None
         with db.transaction(write=False) as conn:
             rule = None
             if job["rule_id"] is not None:
                 rule = conn.execute(
-                    """SELECT rule_id, revision, entity_type, alias_key, status, conditions
+                    """SELECT rule_id, revision, entity_type, alias_key, tech_id, status, conditions
                          FROM dictionary.rule_version
                         WHERE rule_id = %s
                         ORDER BY revision DESC
@@ -271,17 +326,23 @@ def process_next_refresh_job(
             if rule is None or rule["entity_type"] not in BRANCH_FOR_ENTITY:
                 matched = []
             else:
+                target_branch = BRANCH_FOR_ENTITY[rule["entity_type"]]
                 raw_conditions = rule["conditions"]
                 conditions = raw_conditions if isinstance(raw_conditions, dict) else (decode(raw_conditions) if raw_conditions else {})
                 meta = conditions.get("meta") if isinstance(conditions, dict) else None
-                from_review = rule["status"] == "active" and isinstance(meta, dict) and bool(meta.get("task_id"))
-                matched = _find_affected_rows(
-                    conn,
-                    job_id=job_id,
-                    entity_type=rule["entity_type"],
-                    alias_key=rule["alias_key"],
-                    open_cards_only=from_review,
-                )
+                has_task_meta = isinstance(meta, dict) and bool(meta.get("task_id"))
+                if has_task_meta and rule["status"] != "active":
+                    matched = []
+                else:
+                    from_review = has_task_meta
+                    matched = _find_affected_rows(
+                        conn,
+                        job_id=job_id,
+                        entity_type=rule["entity_type"],
+                        alias_key=rule["alias_key"],
+                        open_cards_only=from_review,
+                        target_tech_id=rule["tech_id"],
+                    )
 
         by_person = {}
         for row in matched:
@@ -296,6 +357,8 @@ def process_next_refresh_job(
                     attempt_count=attempt_count,
                     person_id=person_id,
                     candidate_revisions=by_person[person_id],
+                    open_cards_only=from_review,
+                    branch=target_branch,
                 )
                 if not still_owned:
                     LOGGER.warning("재판정 작업 %s 소유권 상실(attempt=%d)로 중단", job_id, attempt_count)
