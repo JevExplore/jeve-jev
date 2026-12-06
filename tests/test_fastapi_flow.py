@@ -1473,13 +1473,20 @@ class SessionAsOfTest(unittest.TestCase):
 
     @unittest.skipUnless(PG_READY, "JEVE_TEST_DATABASE_URL이 필요합니다.")
     def test_connections_carry_as_of(self):
+        sep = "&" if "?" in TEST_DSN else "?"
+        dsn_with_timeout = f"{TEST_DSN}{sep}options=-c%20statement_timeout%3D5000"
         with patch.dict(os.environ, {"JEVE_AS_OF": "20261201"}):
-            db = Database(TEST_DSN, min_size=1, max_size=1)
+            db = Database(dsn_with_timeout, min_size=1, max_size=1)
         try:
             with db.transaction(write=False) as conn:
-                row = conn.execute("SELECT current_setting('jeve.as_of', true) AS v, work.as_of_date() AS d").fetchone()
+                row = conn.execute(
+                    "SELECT current_setting('jeve.as_of', true) AS v,"
+                    " work.as_of_date() AS d,"
+                    " current_setting('statement_timeout') AS st"
+                ).fetchone()
             self.assertEqual(row["v"], "20261201")
             self.assertEqual(str(row["d"]), "2026-12-01")  # 트리거가 쓰는 기준일
+            self.assertEqual(row["st"], "5s")  # 기존 DSN options 보존
         finally:
             db.close()
 
