@@ -1,4 +1,5 @@
 """PostgreSQL(RDS) storage for normalization jobs, dictionary rules, and approved participations."""
+import datetime
 import json
 import os
 from contextlib import contextmanager
@@ -90,18 +91,6 @@ CREATE TABLE IF NOT EXISTS jev_api.participations (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS participations_person_idx ON jev_api.participations(person_id, participation_id);
-
-CREATE TABLE IF NOT EXISTS jev_api.outbox (
-    event_id BIGSERIAL PRIMARY KEY,
-    batch_id BIGINT REFERENCES jev_api.outbox(event_id),
-    person_id TEXT NOT NULL REFERENCES jev_api.profiles(person_id),
-    participation_id TEXT NOT NULL,
-    event_type TEXT NOT NULL CHECK (event_type IN ('UPSERT', 'DELETE')),
-    payload TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (event_type = 'DELETE' OR payload IS NOT NULL)
-);
-CREATE INDEX IF NOT EXISTS outbox_batch_idx ON jev_api.outbox(batch_id, event_id);
 """
 
 
@@ -155,16 +144,43 @@ def dsn_from_env():
     return urlunsplit(("postgresql", f"{q_user}:{q_pass}@{host}:{port}", f"/{dbname}", urlencode(query), ""))
 
 
+def configured_as_of():
+    """JEVE_AS_OF를 검증해 YYYYMMDD 문자열로 돌려준다 (#66, jeve-server#139). 비면 None."""
+    value = os.getenv("JEVE_AS_OF", "").strip()
+    if not value:
+        return None
+    try:
+        if len(value) != 8 or not value.isascii() or not value.isdigit():
+            raise ValueError
+        datetime.datetime.strptime(value, "%Y%m%d")
+    except ValueError:
+        raise ValueError("JEVE_AS_OF는 YYYYMMDD 날짜여야 합니다: {!r}".format(value)) from None
+    return value
+
+
+def session_options():
+    """호환용: JEVE_AS_OF 설정값을 libpq options 사전으로 돌려준다."""
+    value = configured_as_of()
+    return {"options": "-c jeve.as_of=" + value} if value else {}
+
+
 class Database:
     def __init__(self, dsn, *, min_size=1, max_size=4):
         self.dsn = dsn
         self.path = dsn.split("@")[-1] if "@" in dsn else dsn
+        as_of = configured_as_of()
+
+        def configure(connection):
+            connection.execute("SELECT set_config('jeve.as_of', %s, false)", (as_of,))
+            connection.commit()
+
         self._pool = ConnectionPool(
             dsn,
             min_size=min_size,
             max_size=max_size,
             open=False,
             kwargs={"row_factory": dict_row},
+            configure=configure if as_of else None,
         )
         self._opened = False
 
