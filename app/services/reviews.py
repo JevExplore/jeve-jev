@@ -5,6 +5,7 @@ from app.db import AliasConflict, decode, encode, register_alias
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
 from jev_loop.client_project import project_covers_period
+from jev_loop.data import lookup_key
 
 
 class ReviewNotFound(LookupError):
@@ -318,6 +319,20 @@ def decide(db, task_id, decision, get_resources):
                                                  row_id=record["row_id"], task_id=task_id, actor=decision["actor"])
                     except AliasConflict as error:
                         raise ReviewConflict(str(error)) from error
+                    if outcome == "added":
+                        rule_row = connection.execute(
+                            """SELECT rule_id FROM dictionary.rule_version
+                                WHERE entity_type = %s AND alias_key = %s AND status = 'active'
+                                ORDER BY created_at DESC, revision DESC
+                                LIMIT 1""",
+                            (kind, lookup_key(text)),
+                        ).fetchone()
+                        if rule_row is not None:
+                            connection.execute(
+                                """INSERT INTO ops.refresh_job (trigger_type, rule_id, status)
+                                   VALUES ('RULE_CHANGE', %s, 'pending')""",
+                                (rule_row["rule_id"],),
+                            )
                     registered.append({"kind": kind, "text": text, "item_id": item_id, "outcome": outcome})
             decision = dict(decision, registered=registered)
             result["branches"][branch] = card
