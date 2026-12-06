@@ -92,7 +92,7 @@ def claim_refresh_job(db, *, lease_seconds=DEFAULT_LEASE_SECONDS):
             return dict(job, attempt_count=next_attempt)
 
 
-def _find_affected_rows(conn, *, job_id, entity_type, alias_key):
+def _find_affected_rows(conn, *, job_id, entity_type, alias_key, open_cards_only=False):
     branch = BRANCH_FOR_ENTITY[entity_type]
     already_handled = {
         r["row_id"]
@@ -101,15 +101,37 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key):
             (job_id,),
         ).fetchall()
     }
-    rows = conn.execute(
-        """SELECT sr.row_id, sr.revision, sr.person_id, sr.raw, sr.context,
-                  sr.source_key, sr.source_version, rr.result
-             FROM jev_api.source_rows sr
-             LEFT JOIN jev_api.row_results rr
-               ON rr.row_id = sr.row_id AND rr.revision = sr.revision
-            WHERE sr.active = TRUE
-            ORDER BY sr.person_id, sr.row_id"""
-    ).fetchall()
+    if open_cards_only:
+        rows = conn.execute(
+            """SELECT sr.row_id, sr.revision, sr.person_id, sr.raw, sr.context,
+                      sr.source_key, sr.source_version, rr.result
+                 FROM jev_api.source_rows sr
+                 JOIN jev_api.row_results rr
+                   ON rr.row_id = sr.row_id AND rr.revision = sr.revision
+                WHERE sr.active = TRUE
+                  AND EXISTS (
+                      SELECT 1 FROM jev_api.review_tasks rt
+                       WHERE rt.row_id = sr.row_id AND rt.revision = sr.revision
+                         AND rt.branch = %s AND rt.status = 'open'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jev_api.review_tasks other
+                       WHERE other.row_id = sr.row_id AND other.revision = sr.revision
+                         AND other.status IN ('changes_requested', 'resolved')
+                  )
+                ORDER BY sr.person_id, sr.row_id""",
+            (branch,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT sr.row_id, sr.revision, sr.person_id, sr.raw, sr.context,
+                      sr.source_key, sr.source_version, rr.result
+                 FROM jev_api.source_rows sr
+                 LEFT JOIN jev_api.row_results rr
+                   ON rr.row_id = sr.row_id AND rr.revision = sr.revision
+                WHERE sr.active = TRUE
+                ORDER BY sr.person_id, sr.row_id"""
+        ).fetchall()
 
     matched = []
     for row in rows:
@@ -117,6 +139,10 @@ def _find_affected_rows(conn, *, job_id, entity_type, alias_key):
             continue
         raw_obj = decode(row["raw"])
         result_obj = decode(row["result"]) if row["result"] else None
+        if open_cards_only:
+            card = ((result_obj or {}).get("branches") or {}).get(branch)
+            if not isinstance(card, dict) or not card.get("issues"):
+                continue
         if _raw_matches_alias(raw_obj, entity_type, alias_key) or _issue_matches_alias(result_obj, branch, alias_key):
             matched.append(row)
     return matched
@@ -235,7 +261,7 @@ def process_next_refresh_job(
             rule = None
             if job["rule_id"] is not None:
                 rule = conn.execute(
-                    """SELECT rule_id, revision, entity_type, alias_key, status
+                    """SELECT rule_id, revision, entity_type, alias_key, status, conditions
                          FROM dictionary.rule_version
                         WHERE rule_id = %s
                         ORDER BY revision DESC
@@ -245,11 +271,16 @@ def process_next_refresh_job(
             if rule is None or rule["entity_type"] not in BRANCH_FOR_ENTITY:
                 matched = []
             else:
+                raw_conditions = rule["conditions"]
+                conditions = raw_conditions if isinstance(raw_conditions, dict) else (decode(raw_conditions) if raw_conditions else {})
+                meta = conditions.get("meta") if isinstance(conditions, dict) else None
+                from_review = rule["status"] == "active" and isinstance(meta, dict) and bool(meta.get("task_id"))
                 matched = _find_affected_rows(
                     conn,
                     job_id=job_id,
                     entity_type=rule["entity_type"],
                     alias_key=rule["alias_key"],
+                    open_cards_only=from_review,
                 )
 
         by_person = {}

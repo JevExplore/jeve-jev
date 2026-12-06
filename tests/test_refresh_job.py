@@ -238,3 +238,66 @@ class RefreshJobFlow(unittest.TestCase):
             s_exhausted = conn.execute("SELECT status FROM ops.refresh_job WHERE job_id = %s", (exhausted_id,)).fetchone()
         self.assertEqual((s_expired["status"], s_expired["attempt_count"]), ("done", 2))
         self.assertEqual(s_exhausted["status"], "failed")
+
+    def test_review_approve_with_register_alias_requeues_only_open_cards_with_same_alias(self):
+        row_a = dict(FIRST_ROW, row_id="V9999-001", tech="오라클DB")
+        row_b = dict(FIRST_ROW, row_id="V9999-002", tech="오라클DB")
+        row_resolved = dict(FIRST_ROW, row_id="V9999-003", tech="오라클DB")
+        row_other = dict(SECOND_ROW, row_id="V9999-004", tech="Java")
+        self.assertEqual(
+            self.client.put(PROFILE_PATH, json=profile(row_a, row_b, row_resolved, row_other)).status_code,
+            202,
+        )
+
+        rds_resources = load_resources_from_rds(self.db)
+        for _ in range(4):
+            self.assertTrue(process_next(self.db, rds_resources, ask_jev, "20261201"))
+
+        open_cards = {c["row_id"]: c for c in self.client.get("/reviews").json()}
+        self.assertEqual(set(open_cards.keys()), {"V9999-001", "V9999-002", "V9999-003"})
+
+        # row_resolved는 사전 등록 없이 먼저 승인해 둠
+        r_pre = self.client.post(
+            f"/reviews/{open_cards['V9999-003']['task_id']}/decision",
+            json={
+                "action": "approve",
+                "actor": "admin1",
+                "decision_revision": open_cards["V9999-003"]["decision_revision"],
+                "item_ids": ["S0070"],
+                "register_alias": False,
+            },
+        )
+        self.assertEqual(r_pre.status_code, 200)
+
+        # row_a를 승인 + 별칭 등록 → 같은 표기의 열린 카드(row_b)만 재판정 대상이 되어야 함
+        r_approve = self.client.post(
+            f"/reviews/{open_cards['V9999-001']['task_id']}/decision",
+            json={
+                "action": "approve",
+                "actor": "admin1",
+                "decision_revision": open_cards["V9999-001"]["decision_revision"],
+                "item_ids": ["S0070"],
+                "register_alias": True,
+            },
+        )
+        self.assertEqual(r_approve.status_code, 200)
+
+        self.assertTrue(process_next_refresh_job(self.db))
+        self.assertFalse(process_next_refresh_job(self.db))
+
+        with self.db.transaction(write=False) as conn:
+            revs = {
+                r["row_id"]: r["revision"]
+                for r in conn.execute(
+                    "SELECT row_id, revision FROM jev_api.source_rows WHERE active = TRUE AND row_id LIKE 'V9999-%%'"
+                ).fetchall()
+            }
+        self.assertEqual(
+            revs,
+            {"V9999-001": 1, "V9999-002": 2, "V9999-003": 1, "V9999-004": 1},
+        )
+
+        # 재큐잉된 row_b를 새 사전으로 처리하면 열린 카드 0건
+        self.assertTrue(process_next(self.db, load_resources_from_rds(self.db), ask_jev, "20261201"))
+        self.assertEqual(self.client.get("/reviews").json(), [])
+

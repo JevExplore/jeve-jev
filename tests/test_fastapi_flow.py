@@ -142,6 +142,19 @@ def _reset_test_state(conn):
     conn.execute('DELETE FROM source."row" WHERE person_id = ANY(%s)', (list(TEST_PERSONS),))
     conn.execute("DELETE FROM ops.outbox WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute("DELETE FROM identity.person WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute(
+        """DELETE FROM ops.refresh_target
+           WHERE row_id LIKE 'V999%%'
+              OR job_id IN (
+                  SELECT j.job_id FROM ops.refresh_job j
+                  JOIN dictionary.rule_version v ON v.rule_id = j.rule_id
+                  WHERE v.origin <> 'baseline'
+              )"""
+    )
+    conn.execute(
+        """DELETE FROM ops.refresh_job
+           WHERE rule_id IN (SELECT rule_id FROM dictionary.rule_version WHERE origin <> 'baseline')"""
+    )
     conn.execute("DELETE FROM dictionary.rule_version WHERE origin <> 'baseline'")
     conn.execute(
         """DELETE FROM dictionary.rule r
