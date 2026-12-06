@@ -32,7 +32,7 @@
 
 ### GraphDB팀과 맞출 인터페이스
 
-- GraphDB 전달은 공용 RDS `ops.outbox`(ERD)로 한다. 한 번의 재계산에서 생긴 참여·기술 변경이 같은 트랜잭션에 `UPSERT`/`DELETE` 이벤트로 쌓이고, 이벤트마다 `publish_revision`이 있어 소비자는 더 새 버전만 적용해 중복·순서 꼬임을 막는다. 처리 상태는 `status`(`pending`→`sent`)로 남긴다. RDB는 확정 상태의 기준이므로 Neo4j 재구축은 확정 참여에서 시작한다. 옛 `GET /normalization/outbox*`(`jev_api.outbox`)는 `#66`에서 지웠다.
+- GraphDB 전달은 공용 RDS `ops.outbox`(ERD)로 한다. 한 번의 재계산에서 생긴 참여·기술 변경이 같은 트랜잭션에 `UPSERT`/`DELETE` 이벤트로 쌓이고, 이벤트마다 `publish_revision`이 있어 소비자는 더 새 버전만 적용해 중복·순서 꼬임을 막는다. 처리 상태는 `status`(`pending`→`sent`)로 남긴다. RDB는 확정 상태의 기준이므로 Neo4j 재구축은 확정 참여와 구간(`final.participation`, `final.participation_segment`)에서 시작하고, 프로젝트 이력 없이 보유기술만 있는 인물의 `HAS_SKILL`은 `final.person_tech`에서 읽는다. 옛 `GET /normalization/outbox*`(`jev_api.outbox`)는 `#66`에서 지웠다.
 - 기간이 붙은 역할과 기술 조건은 **동일 구간**을 기준으로 검사한다. 예컨대 1차 구간에만 기술을 썼다면 참여 전체의 기술 합집합과 2차 구간 날짜를 조합하면 오탐이 생긴다. GraphDB에 구간을 보존하고 Cypher의 기간 조건과 역할/기술 조건을 같은 구간에 적용한다.
 - 각 구간의 `row_id`와 `source_revision`을 검색 근거 키로 넘긴다. 사용자가 근거를 열면 이 버전의 RDB 원문을 조회한다. 신규 승인 대기 중에 최신 원천을 보여 주면 검색 당시 승인 근거와 달라진다.
 - `ops.outbox` 범위는 확정 참여(`participation`)와 인물 보유기술(`person_tech`)이며, GraphDB 소비자는 이벤트를 건별로 처리해 `PARTICIPATED_IN`, `HAS_SKILL`, `WORKED_WITH`를 갱신한다. 검색 경로는 자연어 조건 추출 → 질의 코드 정규화 → Cypher 생성 → Neo4j 조회 → RDB 근거 결합이다. FastAPI 백엔드(`main`)의 API는 위 적재와 근거 계약까지 제공하며, 자연어 검색 연결은 팀 통합 단계다.
