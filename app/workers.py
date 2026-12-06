@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import math
 import os
 import time
 from contextlib import closing
@@ -17,6 +18,7 @@ from jev_loop.run import quiet_dry_run
 
 from app.db import Database, decode, dsn_from_env, encode, register_alias, with_rules
 from app.rds_resources import load_resources_from_rds
+from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
 from app.services.refresh import process_next_refresh_job
@@ -146,6 +148,81 @@ def process_next(db, resources, ask_jev, as_of, *, strict_period=False):
     return True
 
 
+# 관리자가 화면에서 마스터를 추가하면 server가 master.change_log에 applied로 남긴다 (jeve-server#150).
+# 직접 넣은 행도 알아채도록 마스터 테이블 행 수도 같이 본다
+MASTER_SIGNATURE_SQL = """
+SELECT (SELECT count(*) FROM master.change_log WHERE status = 'applied') AS changes,
+       (SELECT max(changed_at) FROM master.change_log WHERE status = 'applied') AS last_change,
+       (SELECT count(*) FROM master.domain) AS domains,
+       (SELECT count(*) FROM master.client) AS clients,
+       (SELECT count(*) FROM master.program) AS programs,
+       (SELECT count(*) FROM master.project) AS projects,
+       (SELECT count(*) FROM master.tech) AS techs,
+       (SELECT count(*) FROM master.role) AS roles
+"""
+
+
+def master_signature(db):
+    with db.transaction(write=False) as connection:
+        # 잠금 등으로 오래 막히면 작업 처리까지 멈추니 짧게 끊고, 실패로 보고 이전 마스터로 계속 처리
+        connection.execute("SET LOCAL statement_timeout = '2s'")
+        row = connection.execute(MASTER_SIGNATURE_SQL).fetchone()
+    return tuple(row[key] for key in ("changes", "last_change", "domains", "clients", "programs", "projects", "techs", "roles"))
+
+
+DEFAULT_MASTER_CHECK_SECONDS = 10.0
+
+
+def master_check_interval():
+    """JEVE_MASTER_CHECK_SECONDS. 비었거나 숫자가 아니거나 0 이하, 무한대면 기본 10초"""
+    text = os.getenv("JEVE_MASTER_CHECK_SECONDS", "").strip()
+    if not text:
+        return DEFAULT_MASTER_CHECK_SECONDS
+    try:
+        value = float(text)
+    except ValueError:
+        value = None
+    if value is None or not math.isfinite(value) or value <= 0:
+        LOGGER.warning("JEVE_MASTER_CHECK_SECONDS=%r는 쓸 수 없어 기본 %s초로 확인", text, DEFAULT_MASTER_CHECK_SECONDS)
+        return DEFAULT_MASTER_CHECK_SECONDS
+    return value
+
+
+class WorkerResources:
+    """워커가 쓰는 마스터와 사전. 마스터가 바뀌면 다시 읽는다 (#76).
+
+    확인은 interval초에 한 번만 한다 (마스터 전체를 다시 읽는 건 바뀌었을 때만).
+    이미 검토로 간 행은 고객사, 기술 마스터 추가 때만 그 갈래 카드를 다시 판정한다 (#80, app/services/master_refresh.py).
+    카드 답변 API는 요청마다 마스터를 새로 읽어서 새 마스터를 바로 고를 수 있다
+    """
+
+    def __init__(self, db, *, interval=None, clock=time.monotonic):
+        self.db, self.clock = db, clock
+        self.interval = master_check_interval() if interval is None else interval
+        try:
+            self.signature = master_signature(db)   # 읽는 도중 바뀐 것도 다음 확인에서 잡히도록 먼저 본다
+        except Exception:
+            # 확인만 실패하면 마스터는 읽고 시작한다. 다음 확인이 되는 순간 한 번 다시 읽는다
+            LOGGER.exception("처음 마스터 변경 확인 실패. 마스터를 읽고 시작해 다음 주기에 다시 확인")
+            self.signature = None
+        self.resources = load_resources_from_rds(db)
+        self.next_check = clock() + self.interval
+
+    def get(self):
+        if self.clock() < self.next_check:
+            return self.resources
+        self.next_check = self.clock() + self.interval
+        try:
+            signature = master_signature(self.db)
+            if signature != self.signature:
+                self.resources = load_resources_from_rds(self.db)
+                LOGGER.info("마스터가 바뀌어 다시 읽음 (applied 변경 %s건)", signature[0])
+                self.signature = signature
+        except Exception:
+            LOGGER.exception("마스터 변경 확인 실패. 이전 마스터로 계속 처리")
+        return self.resources
+
+
 HEARTBEAT_PATH = os.getenv("JEVE_WORKER_HEARTBEAT", "/tmp/jeve-worker-heartbeat")
 
 
@@ -163,13 +240,14 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
 
     touch_heartbeat()
     as_of = as_of_date()
-    resources = load_resources_from_rds(db)
+    resources = WorkerResources(db)
     ask_jev = quiet_dry_run if dry_run else jev_client_from_env()
     scan_cfg = s3_scan_config()
     scan_enabled = (not dry_run) and scan_cfg["enabled"] and bool(scan_cfg["bucket"])
     s3_client = make_s3_client() if scan_enabled else None
     failed_versions = {}
     next_scan_at = 0.0
+    next_master_enqueue_at = 0.0
     if scan_enabled:
         LOGGER.info(
             "S3 원천 자동 스캔 활성화: s3://%s/%s (주기 %d초)",
@@ -193,9 +271,19 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 except Exception:
                     LOGGER.exception("S3 원천 자동 스캔 실패")
                 next_scan_at = time.monotonic() + scan_cfg["interval_seconds"]
+            # dry-run은 Jev 답이 모두 판단 불가라 작업만 소진하니 마스터 추가 재판정을 하지 않는다
+            if not dry_run and time.monotonic() >= next_master_enqueue_at:
+                try:
+                    enqueue_master_refresh_jobs(db)
+                except Exception:
+                    LOGGER.exception("마스터 추가 재판정 작업 만들기 실패")
+                next_master_enqueue_at = time.monotonic() + resources.interval
             if process_next_refresh_job(db):
                 continue
-            if process_next(db, resources, ask_jev, as_of, strict_period=strict_period):
+            if not dry_run and process_next_master_refresh(db, ask_jev, as_of, strict_period=strict_period,
+                                                           on_progress=touch_heartbeat):
+                continue
+            if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue
             if once:
                 return

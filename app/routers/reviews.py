@@ -108,7 +108,7 @@ def dashboard_summary(request: Request, top: int = Query(10, ge=1, le=50)):
 @admin_router.get("/changes")
 def list_changes(request: Request, limit: int = Query(50, ge=1, le=200),
                  before: Optional[str] = Query(None, max_length=100),
-                 source: Optional[list[Literal["review", "auto", "dictionary"]]] = Query(None),
+                 source: Optional[list[Literal["review", "auto", "dictionary", "master"]]] = Query(None),
                  action: Optional[list[ShortText]] = Query(None),
                  actor: Optional[list[ShortText]] = Query(None),
                  since: Optional[datetime.datetime] = None,
@@ -116,7 +116,7 @@ def list_changes(request: Request, limit: int = Query(50, ge=1, le=200),
                  q_actor: Optional[list[ShortText]] = Query(None, max_length=50)):
     """처리 내역 최신 순. 다음 페이지는 응답 next_before를 before로 (조건은 같은 값으로 다시 보냄).
 
-    source·action·actor는 여러 번 주면 OR. since는 이 시각 이후(시간대 없으면 KST).
+    source(review, auto, dictionary, master), action, actor는 여러 번 주면 OR. since는 이 시각 이후(시간대 없으면 KST).
     q는 표기·결과 코드·이름·처리자·사람 ID 검색, q_actor는 q로 이름이 맞은 처리자 ID(server가 채움).
     counts는 source만 빼고 조건을 건 출처별 건수
     """

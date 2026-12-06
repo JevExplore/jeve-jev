@@ -27,6 +27,7 @@ flowchart LR
     Reg --> Jobs["RDB 원천 버전과 작업 큐 (jev_api)"]
     Jobs --> Normalize["정규화 워커 (app/workers.py)"]
     Refresh["사전 변경 재판정 (ops.refresh_job)"] --> Normalize
+    MasterRefresh["고객사, 기술 마스터 추가 시 그 갈래 User2 대기 재판정 (MASTER_CHANGE)"] --> Work
     Normalize --> Engine["jev_loop 사전, Master, Jev"]
     Engine --> Work["RDB 판정(work.career)과 검토 카드"]
     Admin["User2 검토 API"] --> Work
@@ -42,6 +43,7 @@ flowchart LR
 | `app/s3_source.py`, `app/services/normalization.py` | S3 `n_data/n_raw/` ETag 비교 스캔·단건 프로필 접수, `row_id`별 변경 감지 및 작업 등록 |
 | `app/workers.py`, `app/rds_resources.py`, `jev_loop/` | 공용 RDS 마스터·사전 로드, S3 주기 스캔, `ops.refresh_job` 소비, 원천 행 정규화 및 heartbeat 갱신 |
 | `app/services/refresh.py` | 별칭 사전 추가·비활성화 시 생성된 `ops.refresh_job(RULE_CHANGE)`을 소비해 영향 행 재판정 큐 등록 |
+| `app/services/master_refresh.py` | 고객사, 기술 마스터 추가(`master.change_log`)마다 `ops.refresh_job(MASTER_CHANGE)`을 만들고 그 갈래의 User2 대기만 다시 판정 (#80) |
 | `app/services/reviews.py` | User2의 승인과 수정 요청, 버전 충돌 검사, 결정 이력, 검토·처리 내역 필터 조회 |
 | `app/db.py`, `app/services/publication.py`, `app/services/rds_sync.py` | 원천·판정 보존, 확정 참여(`final.participation`)·기술 숙련도(`final.person_tech`)·`ops.outbox` 동시 반영 |
 
@@ -83,7 +85,7 @@ curl -X PUT http://127.0.0.1:8000/normalization/profiles/V0001 \
 | `POST /reviews/{task_id}/decision` | 현재 `decision_revision`에 승인 또는 수정 요청 기록. 이전 원천이나 이미 변경된 카드에는 `409`. **승인 + 사전 추가**는 `register_alias: true`(걸린 표기가 여럿이면 `aliases: [{text, item_id}]`) |
 | `GET /normalization/dictionary` | 운영 중 사전에 더하거나 막은 표기 (출처 `jev` 또는 `user2`, 상태 `active` 또는 `blocked`). `include_base=true`면 시작 사전 표기도 출처 `baseline`으로 같이 |
 | `GET /dashboard/summary` | 관리자 홈 요약: 행 수(`rows`: 전체, 처리 중, 자동 확정, 검토 완료, 검토 대기), 칸 수(`cells`: 행 × 갈래 3칸 기준의 전체, 처리 중, 자동 확정, 검토 완료, 열린 카드 `pending`, 수정 요청 카드 `held`. `pending`은 `GET /reviews`의 `X-Total-Count`(열린 카드)와 같다. `rows.pending`은 열린 카드나 수정 요청 카드가 하나라도 있는 행 수라서 `cells.pending`과 대소가 정해져 있지 않다), 갈래별 대기 `pending_by_branch`(열린 카드와 수정 요청 카드를 합친 카드 수. 수정 요청이 없을 때만 `cells.pending`과 합이 같다), 확신도 구간(high 0.7 이상, medium 0.5~0.7, low), 가장 오래 기다린 일수, 최근 7일 승인 수(KST), 반복해서 걸린 표기 상위 `top`개 |
-| `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`). `source`·`action`·`actor`(복수 지정 시 OR), `since`(시간대 생략 시 KST), `q`·`q_actor` 필터 지원. 다음 페이지는 응답 `next_before`를 `before`로 |
+| `GET /changes?limit=&before=` | 처리 내역 최신 순: User2 결정(`review`), 자동 확정(`auto`), 사전 등록과 막음(`dictionary`), 관리자 마스터 추가(`master`, `master.change_log`의 applied create). `source`·`action`·`actor`(복수 지정 시 OR), `since`(시간대 생략 시 KST), `q`·`q_actor` 필터 지원. 다음 페이지는 응답 `next_before`를 `before`로 |
 | `GET /normalization/people/{person_id}/participations` | 확정 참여와 구간 조회. 수정본이 대기 중인 동안 마지막 확정본 유지 |
 | `GET /normalization/rows/{row_id}/evidence/{source_revision}` | GraphDB가 가리킨 승인 구간의 원천 버전 조회 |
 
@@ -101,6 +103,17 @@ FastAPI에서 같은 순서를 재현할 때는 처음에 사람별 초기 이�
   - 표기 하나는 코드 하나. Jev 등록이 다른 코드와 부딪히면 그 표기를 막고(`blocked`), User2 등록이 부딪히거나 막힌 표기면 `409`로 알려 주고 아무것도 바꾸지 않는다
   - 시작 사전에 있는 표기, 팀이 정할 수 없는 표기(`팀장`, `Architect`, `사업관리`, `품질관리`, `이슈관리`), 프로젝트명은 등록하지 않는다
   - 관리자가 별칭 사전 화면에서 규칙을 추가·비활성화하면 `jeve-server`가 `ops.refresh_job(RULE_CHANGE)`을 적재하고, 워커(`app/services/refresh.py`)가 영향 받는 활성 원천 행을 재판정 큐에 자동 등록한다
+- **새 마스터는 워커가 다시 읽는다 (#76).** 관리자가 화면에서 마스터를 추가하면 `jeve-server`가 `master.change_log`에 `applied`로 남긴다. 워커는 10초(`JEVE_MASTER_CHECK_SECONDS`)마다 `change_log`와 마스터 테이블 행 수를 보고, 바뀌었으면 마스터를 다시 읽는다. 이미 검토로 간 행은 아래 고객사, 기술 마스터 추가 때만 다시 판정한다(카드 답변 API는 요청마다 마스터를 새로 읽어서 기존 카드에서도 새 마스터 코드를 받는다. 검토 화면은 '목록에 없음'에서 `GET /admin/masters`로 전체 마스터를 검색해 고른다)
+- **고객사, 기술 마스터가 추가되면 그 갈래의 User2 대기를 다시 판정한다 (#80).** 예를 들어 마스터에 없던 입사 전 직장 A가 적힌 User2 대기 6건은 A를 고객사 마스터에 추가하면 User2가 누르지 않아도 닫힌다. 이미 확정된 행(자동 확정, User2 승인)은 건드리지 않는다.
+  - 워커가 `master.change_log`(applied, create, `client` 또는 `tech`)마다 `ops.refresh_job(MASTER_CHANGE)`을 하나 만들고, 같은 종류의 밀린 작업을 묶어 User2 대기를 한 번만 돈다. 같은 종류는 워커 하나만 돈다
+  - 고객사는 `client_project`, 기술은 `tech` 갈래만 새 마스터로 다시 판정한다. 행 revision, 다른 갈래, 확정된 칸은 그대로 둔다
+  - 확정되면 카드를 닫고 처리 내역에 `master_refresh`(처리자 `jev`)로 남긴다. 고객사는 Jev가 0.95 이상으로 고른 표기를 새 행과 같이 사전에 넣는다(기술은 원문 전체를 다시 판정해 표기와 코드 짝이 바뀔 수 있어 넣지 않는다). 여전히 애매하면 카드를 건드리지 않는다(User2가 보던 카드가 바뀌지 않게)
+  - 이미 확정돼 있던 코드(기술 칸의 다른 기술, 고객사만 정해진 카드의 고객사)가 다시 판정에서 바뀌면 카드를 그대로 둔다
+  - 판정에서 검토 항목이 나온 카드만 대상이다. 관리자가 자동 확정된 칸을 확인하려고 연 카드는 건드리지 않는다
+  - 카드 한 장이 오류가 나도 나머지를 끝까지 돌고, 다 돈 뒤 작업을 재시도로 돌린다 (최대 3번)
+  - 카드 답변과 같은 사람 단위 잠금을 잡고 쓰며, 다시 판정하는 사이 User2가 먼저 답했거나 수정 요청이 걸린 카드는 건너뛴다
+  - 처리 내역에서 카드로 확정된 칸(User2 승인, 마스터 추가 재판정)은 자동 확정으로 한 번 더 세지 않는다
+  - 데모(dry-run) 워커는 하지 않는다. 프로젝트, 역할 마스터 추가는 대상이 아니다
 - 워커는 참여 기간을 품는 계약이 없으면 그 고객사 전체 계약으로 넓혀 묻는다(채택 파이프라인과 같음). `--strict-period`를 주면 넓히지 않고 `PROJECT_PERIOD_CONFLICT` 카드로 보낸다
 
 ### S3 연동 및 운영 기준 (EKS `p2-3`)
