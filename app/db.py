@@ -150,7 +150,7 @@ def configured_as_of():
     if not value:
         return None
     try:
-        if len(value) != 8 or not value.isdigit():
+        if len(value) != 8 or not value.isascii() or not value.isdigit():
             raise ValueError
         datetime.datetime.strptime(value, "%Y%m%d")
     except ValueError:

@@ -1467,7 +1467,7 @@ class SessionAsOfTest(unittest.TestCase):
             self.assertEqual(session_options(), {})
         with patch.dict(os.environ, {"JEVE_AS_OF": " 20261201 "}):
             self.assertEqual(session_options(), {"options": "-c jeve.as_of=20261201"})
-        for bad in ("2026-12-01", "20261301", "2026120", "20261201 -c x=1"):
+        for bad in ("2026-12-01", "20261301", "2026120", "20261201 -c x=1", "2026121\uff19"):
             with patch.dict(os.environ, {"JEVE_AS_OF": bad}), self.assertRaises(ValueError):
                 session_options()
 
