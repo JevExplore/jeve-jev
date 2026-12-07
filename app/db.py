@@ -216,6 +216,11 @@ class Database:
 # ---------------------------------------------------------------- RDS 별칭 사전 (dictionary.*)
 DICTIONARY_BRANCH = {"client": "client_project", "tech": "tech", "role": "role"}
 TARGET_COLUMN = {"client": "client_id", "tech": "tech_id", "role": "role_id"}
+OTHER_MASTER_NAMES = {
+    "client": "SELECT unnest(ARRAY[name, display_name, abbr]) AS name FROM master.client WHERE client_id <> %s",
+    "tech": "SELECT name FROM master.tech WHERE tech_id <> %s",
+    "role": "SELECT unnest(ARRAY[name, full_name, ko_name]) AS name FROM master.role WHERE role_id <> %s",
+}
 
 LATEST_RULES_SQL = """
 SELECT v.rule_id, v.revision, v.entity_type AS kind, v.alias_key, v.alias_text,
@@ -303,6 +308,13 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
         LATEST_RULES_SQL + " AND v.entity_type = %s AND v.alias_key = %s ORDER BY v.created_at DESC LIMIT 1",
         (kind, key),
     ).fetchone()
+
+    if existing is None or existing["status"] == "inactive":
+        names = connection.execute(OTHER_MASTER_NAMES[kind], (item_id,)).fetchall()
+        if any(lookup_key(row["name"] or "") == key for row in names):
+            if user2:
+                raise AliasConflict(f"'{text}'는 다른 마스터 코드의 이름입니다. 승인만 하세요.")
+            return "skipped"
 
     if existing is None:
         rule_id = connection.execute(

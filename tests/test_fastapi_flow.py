@@ -500,6 +500,27 @@ class FastApiFlow(unittest.TestCase):
         self.process()
         self.assertEqual(self.client.get("/reviews").json(), [])
 
+    def test_user2_cannot_register_another_master_name(self):
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        with self.db.transaction() as connection:
+            connection.execute(
+                """INSERT INTO master.role (role_id, name, role_group, full_name)
+                   VALUES ('RZT1', '테스트 역할', '실무', '영문  약칭 확인')"""
+            )
+
+        def remove_role():
+            with self.db.transaction() as connection:
+                connection.execute("DELETE FROM master.role WHERE role_id = 'RZT1'")
+
+        self.addCleanup(remove_role)
+        refused = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(self.dictionary(), [])
+        self.assertEqual(self.client.get("/reviews").json()[0]["status"], "open")
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)
+
     def test_plain_approve_does_not_register(self):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
         self.process()
