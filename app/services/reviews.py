@@ -487,7 +487,7 @@ def _names(resources, branch, codes):
 
 
 CHANGE_SOURCES = ("review", "auto", "dictionary", "master")
-MASTER_BRANCH = {"client": "client_project", "project": "client_project", "tech": "tech", "role": "role"}
+MASTER_BRANCH = {"client": "client_project", "project": "client_project", "program": "client_project", "tech": "tech", "role": "role"}
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 
