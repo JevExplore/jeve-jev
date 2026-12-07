@@ -485,6 +485,45 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual([(item["id"], item["via"]) for item in role["confirmed"]], [("R0003", "dict")])
         self.assertEqual(role["trace"]["calls"], 0)
 
+    def test_auto_registration_preserves_matching_master_alias_added_during_normalization(self):
+        notation = "개발 담당"
+        self.submit(dict(FIRST_ROW, role=notation))
+        registered = False
+
+        def confident(state, questions):
+            nonlocal registered
+            if state.get("조각") == notation:
+                if not registered:
+                    # 작업이 사전을 읽은 뒤 관리자가 동일한 이름의 마스터와 별칭을 등록한 경우.
+                    with self.db.transaction() as conn:
+                        conn.execute("UPDATE master.role SET full_name = %s WHERE role_id = 'R0001'", (notation,))
+                        rule_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+                        conn.execute(
+                            """INSERT INTO dictionary.rule_version
+                                 (rule_id, revision, entity_type, alias_key, alias_text, role_id, origin, status)
+                               VALUES (%s, 1, 'role', %s, %s, 'R0001', 'user2', 'active')""",
+                            (rule_id, notation, notation),
+                        )
+                    registered = True
+                return {"pick": {"choice": "R0003 개발자", "probabilities": {"R0003 개발자": 0.97}},
+                        "count": {"choice": "하나", "probabilities": {"하나": 0.95}}}
+            return ask_jev(state, questions)
+
+        with self.db.transaction(write=False) as conn:
+            original_name = conn.execute("SELECT full_name FROM master.role WHERE role_id = 'R0001'").fetchone()["full_name"]
+
+        def restore_name():
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE master.role SET full_name = %s WHERE role_id = 'R0001'", (original_name,))
+
+        self.addCleanup(restore_name)
+        self.assertTrue(process_next(self.db, RESOURCES, confident, "20261201"))
+        self.assertTrue(registered)
+        rule, = self.dictionary()
+        self.assertEqual((rule["status"], rule["item_id"]), ("active", "R0001"))
+        role = self.client.get("/normalization/rows/V9999-001").json()["result"]["branches"]["role"]
+        self.assertEqual(role["confirmed"][0]["id"], "R0003")
+
     def test_user2_approve_and_register_alias(self):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
         self.process()
@@ -517,6 +556,7 @@ class FastApiFlow(unittest.TestCase):
         self.addCleanup(remove_role)
         refused = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
         self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(refused.json()["detail"]["code"], "ALIAS_CONFLICT")
         self.assertEqual(self.dictionary(), [])
         self.assertEqual(self.client.get("/reviews").json()[0]["status"], "open")
         self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)

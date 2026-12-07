@@ -89,6 +89,8 @@ def decide(request: Request, task_id: int, decision: ReviewDecision):
         return reviews.decide(request.app.state.db, task_id, decision.model_dump(), request.app.state.get_resources)
     except reviews.ReviewNotFound as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except reviews.ReviewAliasConflict as error:
+        raise HTTPException(status_code=409, detail={"code": "ALIAS_CONFLICT", "message": str(error)}) from error
     except reviews.ReviewConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except reviews.InvalidDecision as error:

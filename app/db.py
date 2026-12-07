@@ -309,7 +309,11 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
         (kind, key),
     ).fetchone()
 
-    if existing is None or existing["status"] == "inactive":
+    would_block = (
+        existing is not None and existing["status"] == "active" and existing["item_id"] != item_id
+        and not user2 and existing["origin"] != "baseline"
+    )
+    if existing is None or existing["status"] == "inactive" or would_block:
         names = connection.execute(OTHER_MASTER_NAMES[kind], (item_id,)).fetchall()
         if any(lookup_key(row["name"] or "") == key for row in names):
             if user2:
