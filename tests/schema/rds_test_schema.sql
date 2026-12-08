@@ -1355,6 +1355,7 @@ CREATE TABLE IF NOT EXISTS final.person_profile (
     person_id                varchar(10)  PRIMARY KEY REFERENCES identity.person(person_id),
     career_started_on       date,
     joined_company_on       date,
+    has_source_profile      boolean      NOT NULL DEFAULT false,
     certifications           jsonb        NOT NULL DEFAULT '[]'::jsonb,
     expert_activities        text,
     awards                   text,

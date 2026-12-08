@@ -121,12 +121,13 @@ def sync_person_profile_from_db(conn, person_id: str, *, mark_summary_pending: b
     if mark_summary_pending:
         conn.execute(
             """INSERT INTO final.person_profile
-                 (person_id, career_started_on, joined_company_on, certifications, expert_activities, awards,
+                 (person_id, career_started_on, joined_company_on, has_source_profile, certifications, expert_activities, awards,
                   summary_status, summary_attempt_count, updated_at)
-               VALUES (%s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
+               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
                ON CONFLICT (person_id) DO UPDATE
                SET career_started_on    = EXCLUDED.career_started_on,
                    joined_company_on    = EXCLUDED.joined_company_on,
+                   has_source_profile   = final.person_profile.has_source_profile OR EXCLUDED.has_source_profile,
                    certifications       = EXCLUDED.certifications,
                    expert_activities     = EXCLUDED.expert_activities,
                    awards                = EXCLUDED.awards,
@@ -134,17 +135,18 @@ def sync_person_profile_from_db(conn, person_id: str, *, mark_summary_pending: b
                    summary_attempt_count = 0,
                    summary_lease_expires_at = NULL,
                    updated_at            = now()""",
-            (person_id, *dates, certs_json, expert_activities, awards),
+            (person_id, *dates, bool(profile_row and profile_row["context"]), certs_json, expert_activities, awards),
         )
     else:
         conn.execute(
             """INSERT INTO final.person_profile
-                 (person_id, career_started_on, joined_company_on, certifications, expert_activities, awards,
+                 (person_id, career_started_on, joined_company_on, has_source_profile, certifications, expert_activities, awards,
                   summary_status, summary_attempt_count, updated_at)
-               VALUES (%s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
+               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
                ON CONFLICT (person_id) DO UPDATE
                SET career_started_on    = EXCLUDED.career_started_on,
                    joined_company_on    = EXCLUDED.joined_company_on,
+                   has_source_profile   = final.person_profile.has_source_profile OR EXCLUDED.has_source_profile,
                    certifications       = EXCLUDED.certifications,
                    expert_activities     = EXCLUDED.expert_activities,
                    awards                = EXCLUDED.awards,
@@ -165,7 +167,7 @@ def sync_person_profile_from_db(conn, person_id: str, *, mark_summary_pending: b
                        ELSE final.person_profile.summary_attempt_count
                    END,
                    updated_at            = now()""",
-            (person_id, *dates, certs_json, expert_activities, awards),
+            (person_id, *dates, bool(profile_row and profile_row["context"]), certs_json, expert_activities, awards),
         )
     return True
 
