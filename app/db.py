@@ -216,10 +216,10 @@ class Database:
 # ---------------------------------------------------------------- RDS 별칭 사전 (dictionary.*)
 DICTIONARY_BRANCH = {"client": "client_project", "tech": "tech", "role": "role"}
 TARGET_COLUMN = {"client": "client_id", "tech": "tech_id", "role": "role_id"}
-OTHER_MASTER_NAMES = {
-    "client": "SELECT unnest(ARRAY[name, display_name, abbr]) AS name FROM master.client WHERE client_id <> %s",
-    "tech": "SELECT name FROM master.tech WHERE tech_id <> %s",
-    "role": "SELECT unnest(ARRAY[name, full_name, ko_name]) AS name FROM master.role WHERE role_id <> %s",
+MASTER_NAMES = {
+    "client": "SELECT client_id AS item_id, unnest(ARRAY[name, display_name, abbr]) AS name FROM master.client",
+    "tech": "SELECT tech_id AS item_id, name FROM master.tech",
+    "role": "SELECT role_id AS item_id, unnest(ARRAY[name, full_name, ko_name]) AS name FROM master.role",
 }
 
 LATEST_RULES_SQL = """
@@ -313,11 +313,16 @@ def register_alias(connection, resources, kind, text, item_id, origin, *, row_id
         existing is not None and existing["status"] == "active" and existing["item_id"] != item_id
         and not user2 and existing["origin"] != "baseline"
     )
-    if existing is None or existing["status"] == "inactive" or would_block:
-        names = connection.execute(OTHER_MASTER_NAMES[kind], (item_id,)).fetchall()
-        if any(lookup_key(row["name"] or "") == key for row in names):
+    needs_activation = existing is None or existing["status"] == "inactive"
+    if needs_activation or would_block:
+        names = connection.execute(MASTER_NAMES[kind]).fetchall()
+        matching_ids = {row["item_id"] for row in names if lookup_key(row["name"] or "") == key}
+        if needs_activation and matching_ids - {item_id}:
             if user2:
                 raise AliasConflict(f"'{text}'는 다른 마스터 코드의 이름입니다. 승인만 하세요.")
+            return "skipped"
+        # 이미 활성인 별칭은 그 대상만 표기를 공식 이름으로 쓰는 경우에 보존한다.
+        if would_block and matching_ids == {existing["item_id"]}:
             return "skipped"
 
     if existing is None:
