@@ -22,7 +22,7 @@ from app.rds_resources import load_resources_from_rds
 from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
 from app.services.profile_summary import process_next_profile_summary, summary_enabled
 from app.services.publication import rebuild_participations
-from app.services.rds_sync import sync_work_career
+from app.services.rds_sync import final_sync_enabled, sync_work_career
 from app.services.refresh import process_next_refresh_job
 
 LOGGER = logging.getLogger(__name__)
@@ -268,7 +268,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
         )
     summary_stopping = Event()
     summary_worker = None
-    if not dry_run and not once and summary_enabled():
+    if not dry_run and not once and final_sync_enabled() and summary_enabled():
         summary_worker = Thread(target=run_profile_summaries, args=(db, summary_stopping))
         summary_worker.start()
     try:

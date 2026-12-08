@@ -10,6 +10,7 @@ from app.db import LATEST_RULES_SQL, decode
 from app.schemas import IngestResult, JobStatus, ProfileSnapshot
 from app.services.normalization import ProfileRevisionConflict, SourceConflict, ingest_profile
 from app.services.publication import get_evidence, list_participations
+from app.services.rds_sync import final_sync_enabled
 
 router = APIRouter(prefix="/normalization", tags=["normalization"])
 
@@ -173,6 +174,9 @@ def trigger_profile_summary_backfill(
     force: bool = Query(default=False, description="true면 이미 요약이 있는 사람도 다시 요약 대기열에 넣는다"),
 ):
     """기존 RDS identity.person 전체의 비정규화 프로필을 final.person_profile에 동기화하고 AI 요약 대기열에 등록한다."""
+    if not final_sync_enabled():
+        raise HTTPException(409, "확정 RDS 동기화가 비활성화되어 프로필 백필을 실행할 수 없습니다.")
+
     from app.services.profile_summary import backfill_person_profiles
 
     return backfill_person_profiles(request.app.state.db, force_resummarize=force)

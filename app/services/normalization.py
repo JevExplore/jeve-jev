@@ -199,7 +199,7 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
         if summary["removed_row_ids"] or (held_tech_changed and (current is not None or bool(profile.get("held_tech")))):
             rebuild_participations(conn, person_id)
         elif final_sync_enabled():
-            sync_person_profile_from_db(conn, person_id, mark_summary_pending=summary_dates_changed)
+            sync_person_profile_from_db(conn, person_id)
         changed = (summary["changed_row_ids"] or summary["removed_row_ids"] or held_tech_changed
                    or profile_fields_changed or summary_dates_changed)
         revision = current_revision + int(bool(changed))

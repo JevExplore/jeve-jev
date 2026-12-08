@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 from app.db import decode
-from app.services.rds_sync import parse_rds_date
+from app.services.rds_sync import final_sync_enabled, parse_rds_date
 
 LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ SUMMARY_PROMPT_VERSION = "v2"
 DEFAULT_SUMMARY_MODEL = "gpt-6-luna"
 MAX_SUMMARY_ATTEMPTS = 3
 SUMMARY_LEASE_INTERVAL = "5 minutes"
+SUMMARY_RETRY_INTERVAL = "30 seconds"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 
 SYSTEM_PROMPT = """\
@@ -104,9 +105,10 @@ def sync_person_profile_from_db(
 
 def _sync_person_profile(conn, person_id: str, mark_summary_pending: bool, force_resummarize: bool) -> bool:
     row = conn.execute(
-        """SELECT profile.context
+        """SELECT profile.context, fp.certifications, fp.expert_activities, fp.awards
              FROM identity.person person
              LEFT JOIN jev_api.profiles profile USING (person_id)
+             LEFT JOIN final.person_profile fp ON fp.person_id = person.person_id
             WHERE person.person_id = %s""",
         (person_id,),
     ).fetchone()
@@ -118,32 +120,39 @@ def _sync_person_profile(conn, person_id: str, mark_summary_pending: bool, force
     certs, expert_activities, awards = extract_profile_fields(meta)
     career_started_on = parse_rds_date(meta.get("start_year"))
     joined_company_on = parse_rds_date(meta.get("ax_start_year"))
+    # 원천 문구나 날짜는 RDS에 반영하지만, 모델이 보는 보유 여부가 같으면 요약을 유지한다.
+    previous_evidence = tuple(bool(row[key]) for key in ("certifications", "expert_activities", "awards"))
+    evidence = (bool(certs), bool(expert_activities), bool(awards))
+    requeue = mark_summary_pending or force_resummarize or (bool(context) and previous_evidence != evidence)
     conn.execute(
         """INSERT INTO final.person_profile AS fp
-               (person_id, career_started_on, joined_company_on, certifications, expert_activities, awards)
-           VALUES (%(person_id)s, %(career_started_on)s, %(joined_company_on)s, %(certs)s::jsonb,
+               (person_id, career_started_on, joined_company_on, has_source_profile,
+                certifications, expert_activities, awards)
+           VALUES (%(person_id)s, %(career_started_on)s, %(joined_company_on)s, %(has_source)s, %(certs)s::jsonb,
                    %(activities)s, %(awards)s)
            ON CONFLICT (person_id) DO UPDATE
            SET career_started_on        = CASE WHEN %(has_source)s THEN EXCLUDED.career_started_on ELSE fp.career_started_on END,
                joined_company_on        = CASE WHEN %(has_source)s THEN EXCLUDED.joined_company_on ELSE fp.joined_company_on END,
+               has_source_profile       = fp.has_source_profile OR EXCLUDED.has_source_profile,
                certifications           = CASE WHEN %(has_source)s THEN EXCLUDED.certifications ELSE fp.certifications END,
                expert_activities       = CASE WHEN %(has_source)s THEN EXCLUDED.expert_activities ELSE fp.expert_activities END,
                awards                  = CASE WHEN %(has_source)s THEN EXCLUDED.awards ELSE fp.awards END,
-               summary_status           = 'pending',
+               summary_status           = CASE WHEN %(requeue)s THEN 'pending' ELSE fp.summary_status END,
                summary_source_hash      = CASE WHEN %(force)s THEN NULL ELSE fp.summary_source_hash END,
-               summary_attempt_count    = 0,
-               summary_lease_expires_at = NULL,
-               summary_last_error       = NULL,
-               updated_at               = now()
-           WHERE %(requeue)s OR %(force)s OR (%(has_source)s AND
+               summary_attempt_count    = CASE WHEN %(requeue)s THEN 0 ELSE fp.summary_attempt_count END,
+               summary_lease_expires_at = CASE WHEN %(requeue)s THEN NULL ELSE fp.summary_lease_expires_at END,
+               summary_last_error       = CASE WHEN %(requeue)s THEN NULL ELSE fp.summary_last_error END,
+               updated_at               = CASE WHEN %(requeue)s THEN now() ELSE fp.updated_at END
+           WHERE %(requeue)s OR (%(has_source)s AND
+                 (NOT fp.has_source_profile OR
                  (fp.career_started_on, fp.joined_company_on, fp.certifications, fp.expert_activities, fp.awards) IS DISTINCT FROM
                  (EXCLUDED.career_started_on, EXCLUDED.joined_company_on,
-                  EXCLUDED.certifications, EXCLUDED.expert_activities, EXCLUDED.awards))""",
+                  EXCLUDED.certifications, EXCLUDED.expert_activities, EXCLUDED.awards)))""",
         {
             "person_id": person_id, "certs": json.dumps(certs, ensure_ascii=False),
             "career_started_on": career_started_on, "joined_company_on": joined_company_on,
             "activities": expert_activities, "awards": awards, "has_source": bool(context),
-            "requeue": mark_summary_pending, "force": force_resummarize,
+            "requeue": requeue, "force": force_resummarize,
         },
     )
     return True
@@ -315,7 +324,8 @@ def _claim_next_summary(db) -> dict | None:
                      FROM final.person_profile
                     WHERE summary_attempt_count < %s
                       AND (
-                          summary_status = 'pending'
+                          (summary_status = 'pending' AND
+                           (summary_attempt_count = 0 OR updated_at <= statement_timestamp() - %s::interval))
                           OR (summary_status = 'processing' AND summary_lease_expires_at <= clock_timestamp())
                       )
                     ORDER BY updated_at, person_id
@@ -330,14 +340,14 @@ def _claim_next_summary(db) -> dict | None:
                 WHERE fp.person_id = picked.person_id
                RETURNING fp.person_id, fp.summary, fp.summary_source_hash,
                          fp.summary_attempt_count, fp.summary_lease_expires_at""",
-            (MAX_SUMMARY_ATTEMPTS, SUMMARY_LEASE_INTERVAL),
+            (MAX_SUMMARY_ATTEMPTS, SUMMARY_RETRY_INTERVAL, SUMMARY_LEASE_INTERVAL),
         ).fetchone()
         return dict(row) if row is not None else None
 
 
 def process_next_profile_summary(db, *, call_llm=None) -> bool:
     """대기 요약 1건을 처리한다. 만료되거나 무효화된 리스의 결과는 버린다."""
-    if call_llm is None and not summary_enabled():
+    if not final_sync_enabled() or (call_llm is None and not summary_enabled()):
         return False
 
     claimed = _claim_next_summary(db)
