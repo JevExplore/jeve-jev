@@ -165,3 +165,14 @@ def trigger_s3_scan(request: Request, limit: Optional[int] = Query(default=None,
         raise HTTPException(503, "S3 스캔 버킷이 설정되지 않았습니다.")
     with closing(make_s3_client()) as s3:
         return scan_s3_prefix(request.app.state.db, s3, bucket=cfg["bucket"], prefix=cfg["prefix"], limit=limit)
+
+
+@router.post("/profile-summaries/backfill")
+def trigger_profile_summary_backfill(
+    request: Request,
+    force: bool = Query(default=False, description="true면 이미 요약이 있는 사람도 다시 요약 대기열에 넣는다"),
+):
+    """기존 RDS identity.person 전체의 비정규화 프로필을 final.person_profile에 동기화하고 AI 요약 대기열에 등록한다."""
+    from app.services.profile_summary import backfill_person_profiles
+
+    return backfill_person_profiles(request.app.state.db, force_resummarize=force)

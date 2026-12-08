@@ -551,3 +551,7 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
             )
 
     sync_person_tech(conn, person_id, [entry[0] for entry in prepared])
+
+    from app.services.profile_summary import sync_person_profile_from_db
+
+    sync_person_profile_from_db(conn, person_id, mark_summary_pending=True)

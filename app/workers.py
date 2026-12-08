@@ -285,6 +285,11 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 continue
             if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue
+            if not dry_run:
+                from app.services.profile_summary import process_next_profile_summary
+
+                if process_next_profile_summary(db):
+                    continue
             if once:
                 return
             time.sleep(1)
