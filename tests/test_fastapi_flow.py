@@ -485,6 +485,63 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual([(item["id"], item["via"]) for item in role["confirmed"]], [("R0003", "dict")])
         self.assertEqual(role["trace"]["calls"], 0)
 
+    def test_auto_registration_preserves_matching_master_alias_added_during_normalization(self):
+        self._assert_auto_registration_with_master_name("R0001", "active")
+
+    def test_auto_registration_blocks_existing_alias_if_name_belongs_to_another_master(self):
+        with self.db.transaction() as conn:
+            conn.execute("""
+                INSERT INTO master.role (role_id, name, role_group, full_name)
+                VALUES ('RZT2', '테스트 역할', '실무', '기존 역할 표기')
+                """)
+
+        def remove_role():
+            with self.db.transaction() as conn:
+                conn.execute("DELETE FROM master.role WHERE role_id = 'RZT2'")
+
+        self.addCleanup(remove_role)
+        self._assert_auto_registration_with_master_name("RZT2", "blocked")
+
+    def _assert_auto_registration_with_master_name(self, master_id, expected_status):
+        notation = "개발 담당"
+        self.submit(dict(FIRST_ROW, role=notation))
+        registered = False
+
+        def confident(state, questions):
+            nonlocal registered
+            if state.get("조각") == notation:
+                if not registered:
+                    # 사전 조회 뒤 다른 트랜잭션이 반영된 상태를 구성한다.
+                    with self.db.transaction() as conn:
+                        conn.execute("UPDATE master.role SET full_name = %s WHERE role_id = %s", (notation, master_id))
+                        rule_id = conn.execute("INSERT INTO dictionary.rule DEFAULT VALUES RETURNING rule_id").fetchone()["rule_id"]
+                        conn.execute(
+                            """INSERT INTO dictionary.rule_version
+                                 (rule_id, revision, entity_type, alias_key, alias_text, role_id, origin, status)
+                               VALUES (%s, 1, 'role', %s, %s, 'R0001', 'user2', 'active')""",
+                            (rule_id, notation, notation),
+                        )
+                    registered = True
+                return {"pick": {"choice": "R0003 개발자", "probabilities": {"R0003 개발자": 0.97}},
+                        "count": {"choice": "하나", "probabilities": {"하나": 0.95}}}
+            return ask_jev(state, questions)
+
+        with self.db.transaction(write=False) as conn:
+            original_name = conn.execute("SELECT full_name FROM master.role WHERE role_id = %s", (master_id,)).fetchone()["full_name"]
+
+        def restore_name():
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE master.role SET full_name = %s WHERE role_id = %s", (original_name, master_id))
+
+        self.addCleanup(restore_name)
+        self.assertTrue(process_next(self.db, RESOURCES, confident, "20261201"))
+        self.assertTrue(registered)
+        rule, = self.dictionary()
+        self.assertEqual(rule["status"], expected_status)
+        self.assertEqual(rule["item_id"], "R0001" if expected_status == "active" else None)
+        role = self.client.get("/normalization/rows/V9999-001").json()["result"]["branches"]["role"]
+        self.assertEqual(role["confirmed"][0]["id"], "R0003")
+
     def test_user2_approve_and_register_alias(self):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
         self.process()
@@ -499,6 +556,28 @@ class FastApiFlow(unittest.TestCase):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"), dict(SECOND_ROW, role="영문 약칭 확인"))
         self.process()
         self.assertEqual(self.client.get("/reviews").json(), [])
+
+    def test_user2_cannot_register_another_master_name(self):
+        self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))
+        self.process()
+        card, = self.client.get("/reviews").json()
+        with self.db.transaction() as connection:
+            connection.execute(
+                """INSERT INTO master.role (role_id, name, role_group, full_name)
+                   VALUES ('RZT1', '테스트 역할', '실무', '영문  약칭 확인')"""
+            )
+
+        def remove_role():
+            with self.db.transaction() as connection:
+                connection.execute("DELETE FROM master.role WHERE role_id = 'RZT1'")
+
+        self.addCleanup(remove_role)
+        refused = self.decide(card, action="approve", item_ids=["R0003"], register_alias=True)
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(refused.json()["detail"]["code"], "ALIAS_CONFLICT")
+        self.assertEqual(self.dictionary(), [])
+        self.assertEqual(self.client.get("/reviews").json()[0]["status"], "open")
+        self.assertEqual(self.decide(card, action="approve", item_ids=["R0003"]).status_code, 200)
 
     def test_plain_approve_does_not_register(self):
         self.submit(dict(FIRST_ROW, role="영문 약칭 확인"))

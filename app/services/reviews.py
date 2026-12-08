@@ -16,6 +16,10 @@ class ReviewConflict(ValueError):
     pass
 
 
+class ReviewAliasConflict(ReviewConflict):
+    pass
+
+
 class InvalidDecision(ValueError):
     pass
 
@@ -318,7 +322,7 @@ def decide(db, task_id, decision, get_resources):
                         outcome = register_alias(connection, resources, kind, text, item_id, "user2",
                                                  row_id=record["row_id"], task_id=task_id, actor=decision["actor"])
                     except AliasConflict as error:
-                        raise ReviewConflict(str(error)) from error
+                        raise ReviewAliasConflict(str(error)) from error
                     if outcome == "added":
                         rule_row = connection.execute(
                             """SELECT rule_id FROM dictionary.rule_version
