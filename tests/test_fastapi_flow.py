@@ -220,6 +220,11 @@ class FastApiFlow(unittest.TestCase):
             "decision_revision": card["decision_revision"], "actor": "reviewer", **values,
         })
 
+    def test_profile_summary_backfill_respects_final_sync_switch(self):
+        with patch.dict(os.environ, {"JEVE_SYNC_FINAL_RDS": "false"}):
+            response = self.client.post("/normalization/profile-summaries/backfill?force=true")
+        self.assertEqual(response.status_code, 409)
+
     def test_only_changed_row_runs_and_review_updates_merged_participation(self):
         initial = self.submit(FIRST_ROW)
         self.assertEqual(self.client.get(f"/normalization/jobs/{initial['job_ids'][0]}").json()["status"], "queued")
