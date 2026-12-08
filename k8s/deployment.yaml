@@ -80,6 +80,8 @@ spec:
             - { name: JEVE_S3_SCAN_ENABLED,          value: "true" }
             - { name: JEVE_S3_SCAN_PREFIX,           value: "n_data/n_raw/" }
             - { name: JEVE_S3_SCAN_INTERVAL_SECONDS, value: "30" }
+            - { name: JEVE_PROFILE_SUMMARY_ENABLED,  value: "true" }
+            - { name: JEVE_SUMMARY_MODEL,            value: "gpt-6-luna" }
           envFrom:
             - configMapRef: { name: s3-config }
             - secretRef: { name: app-secrets }

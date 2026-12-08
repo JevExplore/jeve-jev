@@ -3,7 +3,8 @@ import re
 
 from app.db import decode, encode
 from app.services.publication import rebuild_participations
-from app.services.rds_sync import sync_person_and_document, sync_source_row
+from app.services.profile_summary import extract_profile_fields, sync_person_profile_from_db
+from app.services.rds_sync import final_sync_enabled, sync_person_and_document, sync_source_row
 from jev_loop.data import to_date
 from jev_loop.project_row import CONTEXT_KEYS
 
@@ -147,9 +148,14 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
         context = _row_context(profile)
         profile_context = encode({key: value for key, value in profile.items() if key != "project"})
         prev_meta = decode(current["context"]) if (current is not None and current["context"]) else {}
+        prev_meta = prev_meta if isinstance(prev_meta, dict) else {}
+        summary_dates_changed = any(
+            prev_meta.get(key) != profile.get(key) for key in ("start_year", "ax_start_year")
+        )
+        profile_fields_changed = extract_profile_fields(prev_meta) != extract_profile_fields(profile)
         held_tech_changed = (
             "held_tech" in profile
-            and (prev_meta.get("held_tech") if isinstance(prev_meta, dict) else None) != profile.get("held_tech")
+            and prev_meta.get("held_tech") != profile.get("held_tech")
         )
         summary = _summary(person_id)
         current_source = current["source_key"] if current is not None else None
@@ -192,9 +198,11 @@ def ingest_profile(db, profile, *, source_key=None, source_version=None, source_
                 summary["removed_row_ids"].append(row_id)
         if summary["removed_row_ids"] or (held_tech_changed and (current is not None or bool(profile.get("held_tech")))):
             rebuild_participations(conn, person_id)
-        revision = current_revision + (
-            1 if (summary["changed_row_ids"] or summary["removed_row_ids"] or held_tech_changed) else 0
-        )
+        elif final_sync_enabled():
+            sync_person_profile_from_db(conn, person_id)
+        changed = (summary["changed_row_ids"] or summary["removed_row_ids"] or held_tech_changed
+                   or profile_fields_changed or summary_dates_changed)
+        revision = current_revision + int(bool(changed))
         conn.execute("UPDATE jev_api.profiles SET profile_revision = %s WHERE person_id = %s",
                      (revision, person_id))
         summary["profile_revision"] = revision

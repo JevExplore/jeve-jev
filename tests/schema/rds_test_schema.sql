@@ -1349,3 +1349,29 @@ $$;
 
 -- 기존 참여 중 줄을 기준일로 맞춤 (Flyway도 같은 Hikari 접속이라 APP_AS_OF를 씀)
 SELECT work.refresh_planned_durations();
+
+-- V11: 인물 상세용 비정규화 프로필 및 AI 3줄 요약
+CREATE TABLE IF NOT EXISTS final.person_profile (
+    person_id                varchar(10)  PRIMARY KEY REFERENCES identity.person(person_id),
+    career_started_on       date,
+    joined_company_on       date,
+    has_source_profile      boolean      NOT NULL DEFAULT false,
+    certifications           jsonb        NOT NULL DEFAULT '[]'::jsonb,
+    expert_activities        text,
+    awards                   text,
+    summary                  text,
+    summary_source_hash      varchar(64),
+    summary_model            varchar(60),
+    summary_prompt_version   varchar(30),
+    summary_generated_at     timestamptz,
+    summary_status           varchar(20)  NOT NULL DEFAULT 'pending'
+                             CHECK (summary_status IN ('pending', 'processing', 'done', 'failed')),
+    summary_attempt_count    int          NOT NULL DEFAULT 0,
+    summary_lease_expires_at timestamptz,
+    summary_last_error       text,
+    updated_at               timestamptz  NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_person_profile_summary_pending
+    ON final.person_profile (summary_status, summary_lease_expires_at)
+    WHERE summary_status IN ('pending', 'processing');

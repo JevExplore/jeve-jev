@@ -5,7 +5,7 @@ import logging
 import os
 
 from app.db import decode, encode
-from jev_loop.data import lookup_key
+from jev_loop.data import lookup_key, to_date
 
 log = logging.getLogger(__name__)
 PROFICIENCY_LEVELS = ((7, "상"), (3, "중"), (0, "하"))
@@ -19,14 +19,14 @@ def _proficiency(project_count):
     return next(level for floor, level in PROFICIENCY_LEVELS if project_count >= floor)
 
 
-def _parse_date(value):
+def parse_rds_date(value):
     if value is None:
         return None
     if isinstance(value, datetime.date):
         return value
     text = str(value).strip()
     if len(text) == 8 and text.isdigit():
-        return datetime.date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        return to_date(text)
     try:
         return datetime.date.fromisoformat(text)
     except ValueError:
@@ -46,8 +46,8 @@ def sync_person_and_document(conn, profile, *, source_key=None, source_version=N
     """
     person_id = profile["person_id"]
     raw_name = (profile.get("person_name") or profile.get("name") or "").strip()[:100] or None
-    raw_start = _parse_date(profile.get("start_year"))
-    raw_ax = _parse_date(profile.get("ax_start_year"))
+    raw_start = parse_rds_date(profile.get("start_year"))
+    raw_ax = parse_rds_date(profile.get("ax_start_year"))
 
     default_date = datetime.date(2000, 1, 1)
     insert_name = raw_name or person_id[:100]
@@ -106,8 +106,8 @@ def sync_work_career(conn, *, row_id, revision, result, review_status, preserve_
     """
     common = result.get("common") or {}
     cp = (result.get("branches") or {}).get("client_project") or {}
-    period_start = _parse_date(cp.get("period_start") or common.get("period_start"))
-    period_end = _parse_date(cp.get("period_end") or common.get("period_end"))
+    period_start = parse_rds_date(cp.get("period_start") or common.get("period_start"))
+    period_end = parse_rds_date(cp.get("period_end") or common.get("period_end"))
     duration = cp.get("duration_months") if cp.get("duration_months") is not None else common.get("duration_months")
     if (period_start is None or period_end is None) and (duration is None or duration <= 0):
         return
@@ -302,7 +302,9 @@ def sync_person_tech(conn, person_id, participations):
         prev_rev = prev_rows[tid]["publish_revision"] if tid in prev_rows else 0
         return max(prev_rev, max_outbox_revs.get(agg_id_for(tid), 0)) + 1
 
-    for tech_id in sorted(prev_rows.keys() - desired.keys()):
+    deleted = prev_rows.keys() - desired.keys()
+    changed = bool(deleted)
+    for tech_id in sorted(deleted):
         conn.execute(
             "DELETE FROM final.person_tech WHERE person_id = %s AND tech_id = %s",
             (person_id, tech_id),
@@ -325,6 +327,7 @@ def sync_person_tech(conn, person_id, participations):
             and prev["declared"] == spec["declared"]
         ):
             continue
+        changed = True
         aid = agg_id_for(tech_id)
         rev = next_rev(tech_id)
         conn.execute(
@@ -352,6 +355,7 @@ def sync_person_tech(conn, person_id, participations):
                VALUES ('person_tech', %s, %s, %s, 'UPSERT', %s::jsonb, %s)""",
             (aid, person_id, rev, payload, _sha256(payload)),
         )
+    return changed
 
 
 def sync_final_participations(conn, person_id, participations, approved_by_row, *, deleted_ids, upserted_payloads):
@@ -393,8 +397,8 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
         domain_id = item.get("domain_id")
         if not client_id or not domain_id or (not pre_hire and not project_id):
             continue
-        p_start = _parse_date(item.get("period_start"))
-        p_end = _parse_date(item.get("period_end"))
+        p_start = parse_rds_date(item.get("period_start"))
+        p_end = parse_rds_date(item.get("period_end"))
         p_dur = item.get("duration_months")
         if (p_start is None or p_end is None) and (p_dur is None or p_dur <= 0):
             continue
@@ -511,8 +515,8 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
                     (row_id, src_rev, career_rev, catalog_rev, snap_json, snap_hash),
                 ).fetchone()["approval_id"]
 
-            s_start = _parse_date(seg.get("period_start"))
-            s_end = _parse_date(seg.get("period_end"))
+            s_start = parse_rds_date(seg.get("period_start"))
+            s_end = parse_rds_date(seg.get("period_end"))
             s_dur = seg.get("duration_months")
             s_end_type = seg.get("period_end_type") or p_end_type
             if s_end_type not in ("recorded", "planned"):
@@ -550,4 +554,10 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
                 (pid, person_id, rev, payload, _sha256(payload)),
             )
 
-    sync_person_tech(conn, person_id, [entry[0] for entry in prepared])
+    tech_changed = sync_person_tech(conn, person_id, [entry[0] for entry in prepared])
+
+    from app.services.profile_summary import sync_person_profile_from_db
+
+    sync_person_profile_from_db(
+        conn, person_id, mark_summary_pending=bool(deleted_ids or upserted_payloads or tech_changed),
+    )
