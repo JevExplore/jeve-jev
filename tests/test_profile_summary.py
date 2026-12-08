@@ -1,9 +1,13 @@
 """final.person_profile 동기화 및 비동기 AI 3줄 요약 워커 단위 테스트."""
 
+import io
+import json
 import unittest
+from unittest.mock import patch
 
 from app.services.profile_summary import (
     SUMMARY_PROMPT_VERSION,
+    call_openai_summary,
     compute_source_hash,
     extract_profile_fields,
 )
@@ -39,6 +43,23 @@ class ProfileSummaryUnitTest(unittest.TestCase):
         self.assertEqual(certs, [])
         self.assertIsNone(activities)
         self.assertIsNone(awards)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+    @patch("app.services.profile_summary.urllib.request.urlopen")
+    def test_luna_request_uses_supported_chat_completion_options(self, urlopen):
+        urlopen.return_value = io.BytesIO(json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"content": "첫 줄\n둘째 줄\n셋째 줄"}}],
+        }).encode())
+        result = call_openai_summary({"has_awards": True}, model="gpt-6-luna")
+
+        request = urlopen.call_args.args[0]
+        body = json.loads(request.data)
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(body["max_completion_tokens"], 400)
+        self.assertNotIn("max_tokens", body)
+        self.assertNotIn("temperature", body)
+        self.assertEqual(json.loads(body["messages"][1]["content"]), {"has_awards": True})
+        self.assertEqual(result, "첫 줄\n둘째 줄\n셋째 줄")
 
     def test_source_hash_changes_on_model_or_input_change(self):
         base = {"participations": [], "skills": [], "certifications": [], "expert_activities": None, "awards": None}

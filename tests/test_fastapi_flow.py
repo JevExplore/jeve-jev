@@ -1,4 +1,5 @@
 """API와 기존 정규화 엔진의 경계에서 상태 변경을 검사한다 (PostgreSQL RDS 통합)."""
+import datetime
 import io
 import json
 import os
@@ -20,7 +21,7 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
     from app.s3_source import poll_sqs
     from app.services.normalization import ingest_profile
     from app.services.profile_summary import (
-        MAX_SUMMARY_ATTEMPTS, process_next_profile_summary, sync_person_profile_from_db,
+        MAX_SUMMARY_ATTEMPTS, build_summary_input, process_next_profile_summary, sync_person_profile_from_db,
     )
     from app.services.master_refresh import claim_master_jobs, enqueue_master_refresh_jobs, process_next_master_refresh
     from app.workers import WorkerResources, api_mode, master_check_interval, claim_job, database_from_env, finish_job, process_next
@@ -243,7 +244,7 @@ class FastApiFlow(unittest.TestCase):
         ingest_profile(self.db, dict(profile(), awards="이전 포상"))
 
         def finish_old_input(payload):
-            self.assertEqual(payload["awards"], "이전 포상")
+            self.assertTrue(payload["has_awards"])
             ingest_profile(self.db, dict(profile(), awards="최근 포상"))
             from app.services.profile_summary import _claim_next_summary
 
@@ -261,6 +262,29 @@ class FastApiFlow(unittest.TestCase):
                 "SELECT summary, summary_status FROM final.person_profile WHERE person_id = %s", (PERSON_ID,),
             ).fetchone()
         self.assertEqual(saved, {"summary": None, "summary_status": "processing"})
+
+    def test_profile_dates_and_model_input_have_separate_contracts(self):
+        ingest_profile(self.db, {
+            "person_id": PERSON_ID,
+            "start_year": "20180701",
+            "project": [],
+            "certifications": ["원천 자격명"],
+            "expert_activities": "원천 전문활동 문구",
+            "awards": "원천 포상 문구",
+        })
+        with self.db.transaction(write=False) as conn:
+            dates = conn.execute(
+                "SELECT career_started_on, joined_company_on FROM final.person_profile WHERE person_id = %s",
+                (PERSON_ID,),
+            ).fetchone()
+            model_input = build_summary_input(conn, PERSON_ID)
+        self.assertEqual(dates, {
+            "career_started_on": datetime.date(2018, 7, 1), "joined_company_on": None,
+        })
+        self.assertEqual(model_input, {
+            "participations": [], "skills": [], "has_certifications": True,
+            "has_expert_activities": True, "has_awards": True,
+        })
 
     def test_summary_reuses_identical_input_and_force_recomputes(self):
         ingest_profile(self.db, dict(profile(), awards="포상"))

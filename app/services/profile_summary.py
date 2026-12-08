@@ -4,7 +4,7 @@
   final.person_profile의 summary_status를 'pending'으로 표시해 워커가 비동기로 처리한다.
 - 입력 해시(source_hash = 프롬프트 버전 + 모델 + 확정 이력/기술 + 자격/전문활동/포상)가 같으면
   LLM을 다시 부르지 않고 건너뛴다.
-- 요약 입력에 별도 이름·사번 필드는 넣지 않는다. 원천 자유서술 필드는 포함된다.
+- 외부 모델에는 역할·도메인·기술과 프로필 보유 여부만 전달한다.
 """
 
 from __future__ import annotations
@@ -18,10 +18,11 @@ import urllib.error
 import urllib.request
 
 from app.db import decode
+from app.services.rds_sync import parse_rds_date
 
 LOGGER = logging.getLogger(__name__)
 
-SUMMARY_PROMPT_VERSION = "v1"
+SUMMARY_PROMPT_VERSION = "v2"
 DEFAULT_SUMMARY_MODEL = "gpt-6-luna"
 MAX_SUMMARY_ATTEMPTS = 3
 SUMMARY_LEASE_INTERVAL = "5 minutes"
@@ -29,13 +30,14 @@ OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 
 SYSTEM_PROMPT = """\
 너는 IT 컨설팅·SI 인재 역량 프로필을 간결하게 요약하는 어시스턴트다.
-주어진 확정 프로젝트 이력, 보유 기술, 자격증, 전문활동, 포상 데이터만을 근거로 인물의 핵심 강점을 정확히 3줄(3문장) 한국어로 요약한다.
+주어진 확정 참여의 역할·도메인·기간, 보유 기술 및 프로필 보유 여부만을 근거로 인물의 핵심 강점을 정확히 3줄(3문장) 한국어로 요약한다.
 
 규칙:
 1. 반드시 줄바꿈으로 구분된 3줄(각 1문장)으로만 답한다. 번호·불릿(-, 1.)은 붙이지 않는다.
 2. 이름, 사번, 나이 등 개인식별정보를 절대 적지 않는다.
 3. 입력 데이터에 없는 사실이나 성과 수치를 추측해 지어내지 않는다.
-4. 1줄: 경력 연차·주요 도메인·핵심 역할, 2줄: 대표 프로젝트·보유 핵심 기술 강점, 3줄: 자격증·전문활동·포상 등 차별화 포인트(해당 항목이 없으면 경력·기술 기반 종합 강점).
+4. 1줄에는 도메인과 역할, 2줄에는 확인된 기술 강점, 3줄에는 확인된 프로필 보유 항목을 우선 요약한다.
+5. 근거가 빠진 항목은 추정하지 말고 확인된 내용으로 채운다. 참여 기간을 합산해 총 경력 연차를 계산하지 않는다.
 """
 
 
@@ -112,13 +114,19 @@ def _sync_person_profile(conn, person_id: str, mark_summary_pending: bool, force
         return False
     # 기접수 원천이 없는 기존 인물은 이미 저장된 프로필 항목을 유지한다.
     context = row["context"]
-    certs, expert_activities, awards = extract_profile_fields(decode(context) if context else None)
+    meta = decode(context) if context else {}
+    certs, expert_activities, awards = extract_profile_fields(meta)
+    career_started_on = parse_rds_date(meta.get("start_year"))
+    joined_company_on = parse_rds_date(meta.get("ax_start_year"))
     conn.execute(
         """INSERT INTO final.person_profile AS fp
-               (person_id, certifications, expert_activities, awards)
-           VALUES (%(person_id)s, %(certs)s::jsonb, %(activities)s, %(awards)s)
+               (person_id, career_started_on, joined_company_on, certifications, expert_activities, awards)
+           VALUES (%(person_id)s, %(career_started_on)s, %(joined_company_on)s, %(certs)s::jsonb,
+                   %(activities)s, %(awards)s)
            ON CONFLICT (person_id) DO UPDATE
-           SET certifications           = CASE WHEN %(has_source)s THEN EXCLUDED.certifications ELSE fp.certifications END,
+           SET career_started_on        = CASE WHEN %(has_source)s THEN EXCLUDED.career_started_on ELSE fp.career_started_on END,
+               joined_company_on        = CASE WHEN %(has_source)s THEN EXCLUDED.joined_company_on ELSE fp.joined_company_on END,
+               certifications           = CASE WHEN %(has_source)s THEN EXCLUDED.certifications ELSE fp.certifications END,
                expert_activities       = CASE WHEN %(has_source)s THEN EXCLUDED.expert_activities ELSE fp.expert_activities END,
                awards                  = CASE WHEN %(has_source)s THEN EXCLUDED.awards ELSE fp.awards END,
                summary_status           = 'pending',
@@ -128,10 +136,12 @@ def _sync_person_profile(conn, person_id: str, mark_summary_pending: bool, force
                summary_last_error       = NULL,
                updated_at               = now()
            WHERE %(requeue)s OR %(force)s OR (%(has_source)s AND
-                 (fp.certifications, fp.expert_activities, fp.awards) IS DISTINCT FROM
-                 (EXCLUDED.certifications, EXCLUDED.expert_activities, EXCLUDED.awards))""",
+                 (fp.career_started_on, fp.joined_company_on, fp.certifications, fp.expert_activities, fp.awards) IS DISTINCT FROM
+                 (EXCLUDED.career_started_on, EXCLUDED.joined_company_on,
+                  EXCLUDED.certifications, EXCLUDED.expert_activities, EXCLUDED.awards))""",
         {
             "person_id": person_id, "certs": json.dumps(certs, ensure_ascii=False),
+            "career_started_on": career_started_on, "joined_company_on": joined_company_on,
             "activities": expert_activities, "awards": awards, "has_source": bool(context),
             "requeue": mark_summary_pending, "force": force_resummarize,
         },
@@ -171,23 +181,15 @@ def backfill_person_profiles(db, *, force_resummarize: bool = False) -> dict:
 
 
 def build_summary_input(conn, person_id: str) -> dict:
-    """확정 데이터(final.*) + 비정규화 프로필에서 실명을 제외한 요약 입력 JSON을 만든다."""
-    person = conn.execute(
-        "SELECT start_year, ax_start_year FROM identity.person WHERE person_id = %s",
-        (person_id,),
-    ).fetchone()
+    """원천 서술이나 고객·프로젝트명이 없는 요약 입력을 구성한다."""
     profile = conn.execute(
         "SELECT certifications, expert_activities, awards FROM final.person_profile WHERE person_id = %s",
         (person_id,),
     ).fetchone()
     participations = conn.execute(
         """SELECT p.pre_hire,
-                  p.period_start,
-                  p.period_end,
                   p.duration_months,
                   p.period_end_type,
-                  proj.name AS project_name,
-                  cli.name AS client_name,
                   COALESCE(dom_p.name, dom_c.name) AS domain_name,
                   COALESCE(
                       (SELECT array_agg(DISTINCT r.name ORDER BY r.name)
@@ -216,16 +218,10 @@ def build_summary_input(conn, person_id: str) -> dict:
     ).fetchall()
 
     return {
-        "career_start_date": person["start_year"].isoformat() if (person and person["start_year"]) else None,
-        "company_join_date": person["ax_start_year"].isoformat() if (person and person["ax_start_year"]) else None,
         "participations": [
             {
-                "project": row["project_name"],
-                "client": row["client_name"],
                 "domain": row["domain_name"],
                 "roles": list(row["roles"] or []),
-                "period_start": row["period_start"].isoformat() if row["period_start"] else None,
-                "period_end": row["period_end"].isoformat() if row["period_end"] else None,
                 "duration_months": row["duration_months"],
                 "ongoing": row["period_end_type"] == "planned",
                 "pre_hire": bool(row["pre_hire"]),
@@ -241,9 +237,9 @@ def build_summary_input(conn, person_id: str) -> dict:
             }
             for row in skills
         ],
-        "certifications": (profile["certifications"] if (profile and profile["certifications"]) else []),
-        "expert_activities": profile["expert_activities"] if profile else None,
-        "awards": profile["awards"] if profile else None,
+        "has_certifications": bool(profile and profile["certifications"]),
+        "has_expert_activities": bool(profile and profile["expert_activities"]),
+        "has_awards": bool(profile and profile["awards"]),
     }
 
 
@@ -268,8 +264,8 @@ def call_openai_summary(summary_input: dict, *, model: str, timeout: float = 30.
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(summary_input, ensure_ascii=False)},
             ],
-            "temperature": 0.2,
-            "max_tokens": 400,
+            "reasoning_effort": "none",
+            "max_completion_tokens": 400,
         },
         ensure_ascii=False,
     ).encode("utf-8")
@@ -291,7 +287,10 @@ def call_openai_summary(summary_input: dict, *, model: str, timeout: float = 30.
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("OpenAI 응답에 choices가 없습니다.")
-    content = (choices[0].get("message") or {}).get("content") or ""
+    choice = choices[0]
+    if choice.get("finish_reason") != "stop":
+        raise RuntimeError("OpenAI 요약이 정상적으로 완료되지 않았습니다.")
+    content = (choice.get("message") or {}).get("content") or ""
     lines = [line.strip() for line in content.splitlines() if line.strip()]
     if len(lines) != 3 or any(re.match(r"^(?:[-*•] |\d+[.)] )", line) for line in lines):
         raise RuntimeError("OpenAI 요약은 번호나 불릿 없이 3줄이어야 합니다.")
@@ -353,9 +352,7 @@ def process_next_profile_summary(db, *, call_llm=None) -> bool:
             summary_input = build_summary_input(conn, person_id)
         source_hash = compute_source_hash(summary_input, model=model)
         reused = bool(claimed["summary"] and claimed["summary_source_hash"] == source_hash)
-        has_evidence = any(
-            summary_input[key] for key in ("participations", "skills", "certifications", "expert_activities", "awards")
-        )
+        has_evidence = any(summary_input.values())
         summary = claimed["summary"] if reused else None
         if has_evidence and not reused:
             summary = call_openai_summary(summary_input, model=model) if call_llm is None else call_llm(summary_input)

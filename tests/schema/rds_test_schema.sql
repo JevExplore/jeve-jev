@@ -1353,6 +1353,8 @@ SELECT work.refresh_planned_durations();
 -- V11: 인물 상세용 비정규화 프로필 및 AI 3줄 요약
 CREATE TABLE IF NOT EXISTS final.person_profile (
     person_id                varchar(10)  PRIMARY KEY REFERENCES identity.person(person_id),
+    career_started_on       date,
+    joined_company_on       date,
     certifications           jsonb        NOT NULL DEFAULT '[]'::jsonb,
     expert_activities        text,
     awards                   text,
