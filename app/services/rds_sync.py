@@ -302,7 +302,9 @@ def sync_person_tech(conn, person_id, participations):
         prev_rev = prev_rows[tid]["publish_revision"] if tid in prev_rows else 0
         return max(prev_rev, max_outbox_revs.get(agg_id_for(tid), 0)) + 1
 
-    for tech_id in sorted(prev_rows.keys() - desired.keys()):
+    deleted = prev_rows.keys() - desired.keys()
+    changed = bool(deleted)
+    for tech_id in sorted(deleted):
         conn.execute(
             "DELETE FROM final.person_tech WHERE person_id = %s AND tech_id = %s",
             (person_id, tech_id),
@@ -325,6 +327,7 @@ def sync_person_tech(conn, person_id, participations):
             and prev["declared"] == spec["declared"]
         ):
             continue
+        changed = True
         aid = agg_id_for(tech_id)
         rev = next_rev(tech_id)
         conn.execute(
@@ -352,6 +355,7 @@ def sync_person_tech(conn, person_id, participations):
                VALUES ('person_tech', %s, %s, %s, 'UPSERT', %s::jsonb, %s)""",
             (aid, person_id, rev, payload, _sha256(payload)),
         )
+    return changed
 
 
 def sync_final_participations(conn, person_id, participations, approved_by_row, *, deleted_ids, upserted_payloads):
@@ -550,8 +554,10 @@ def sync_final_participations(conn, person_id, participations, approved_by_row, 
                 (pid, person_id, rev, payload, _sha256(payload)),
             )
 
-    sync_person_tech(conn, person_id, [entry[0] for entry in prepared])
+    tech_changed = sync_person_tech(conn, person_id, [entry[0] for entry in prepared])
 
     from app.services.profile_summary import sync_person_profile_from_db
 
-    sync_person_profile_from_db(conn, person_id, mark_summary_pending=True)
+    sync_person_profile_from_db(
+        conn, person_id, mark_summary_pending=bool(deleted_ids or upserted_payloads or tech_changed),
+    )

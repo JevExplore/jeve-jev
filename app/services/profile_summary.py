@@ -13,11 +13,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 
 from app.db import decode
-from app.services.rds_sync import parse_rds_date
+from app.services.rds_sync import final_sync_enabled, parse_rds_date
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ SUMMARY_PROMPT_VERSION = "v2"
 DEFAULT_SUMMARY_MODEL = "gpt-6-luna"
 MAX_SUMMARY_ATTEMPTS = 3
 SUMMARY_LEASE_INTERVAL = "5 minutes"
+SUMMARY_RETRY_INTERVAL = "30 seconds"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 
 SYSTEM_PROMPT = """\
@@ -60,27 +62,25 @@ def _normalize_certifications(raw) -> list[dict]:
     items = []
     for entry in raw:
         if isinstance(entry, str):
-            text = entry.strip()
+            text = _normalize_text(entry)
             if text:
                 items.append({"cert_name": text, "issuer": None, "acquired_date": None})
         elif isinstance(entry, dict):
-            name = (entry.get("cert_name") or entry.get("name") or "").strip()
+            name = _normalize_text(entry.get("cert_name")) or _normalize_text(entry.get("name"))
             if not name:
                 continue
-            issuer = (entry.get("issuer") or "").strip() or None
-            acquired = (entry.get("acquired_date") or entry.get("acquiredDate") or "").strip() or None
+            issuer = _normalize_text(entry.get("issuer"))
+            acquired = _normalize_text(entry.get("acquired_date")) or _normalize_text(entry.get("acquiredDate"))
             items.append({"cert_name": name, "issuer": issuer, "acquired_date": acquired})
     return items
 
 
 def _normalize_text(raw) -> str | None:
-    if raw is None:
-        return None
     if isinstance(raw, list):
-        lines = [str(item).strip() for item in raw if str(item).strip()]
-        text = "\n".join(lines)
-    else:
-        text = str(raw).strip()
+        return "\n".join(line for item in raw if (line := _normalize_text(item))) or None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
     return text if text and text != "-" else None
 
 
@@ -94,97 +94,95 @@ def extract_profile_fields(meta: dict | None) -> tuple[list[dict], str | None, s
     )
 
 
-def sync_person_profile_from_db(conn, person_id: str, *, mark_summary_pending: bool = True) -> bool:
-    """jev_api.profiles.context의 비정규화 필드(자격증·전문활동·포상)를 final.person_profile에 동기화한다.
-
-    final.person_profile 테이블이 아직 없는 환경(V11 마이그레이션 전)이면 조용히 건너뛴다.
-    """
+def sync_person_profile_from_db(
+    conn, person_id: str, *, mark_summary_pending: bool = False, force_resummarize: bool = False,
+) -> bool:
+    """기존 승인과 같은 트랜잭션에서 원천 프로필을 동기화하고 변경될 때 요약을 대기시킨다."""
     if not has_person_profile_table(conn):
         return False
+    return _sync_person_profile(conn, person_id, mark_summary_pending, force_resummarize)
 
-    person_exists = conn.execute(
-        "SELECT 1 FROM identity.person WHERE person_id = %s",
+
+def _sync_person_profile(conn, person_id: str, mark_summary_pending: bool, force_resummarize: bool) -> bool:
+    row = conn.execute(
+        """SELECT profile.context, fp.certifications, fp.expert_activities, fp.awards
+             FROM identity.person person
+             LEFT JOIN jev_api.profiles profile USING (person_id)
+             LEFT JOIN final.person_profile fp ON fp.person_id = person.person_id
+            WHERE person.person_id = %s""",
         (person_id,),
     ).fetchone()
-    if person_exists is None:
+    if row is None:
         return False
-
-    profile_row = conn.execute(
-        "SELECT context FROM jev_api.profiles WHERE person_id = %s",
-        (person_id,),
-    ).fetchone()
-    meta = decode(profile_row["context"]) if (profile_row and profile_row["context"]) else {}
+    # 기접수 원천이 없는 기존 인물은 이미 저장된 프로필 항목을 유지한다.
+    context = row["context"]
+    meta = decode(context) if context else {}
     certs, expert_activities, awards = extract_profile_fields(meta)
-    dates = (parse_rds_date(meta.get("start_year")), parse_rds_date(meta.get("ax_start_year")))
-    certs_json = json.dumps(certs, ensure_ascii=False, sort_keys=True)
-
-    if mark_summary_pending:
-        conn.execute(
-            """INSERT INTO final.person_profile
-                 (person_id, career_started_on, joined_company_on, has_source_profile, certifications, expert_activities, awards,
-                  summary_status, summary_attempt_count, updated_at)
-               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
-               ON CONFLICT (person_id) DO UPDATE
-               SET career_started_on    = EXCLUDED.career_started_on,
-                   joined_company_on    = EXCLUDED.joined_company_on,
-                   has_source_profile   = final.person_profile.has_source_profile OR EXCLUDED.has_source_profile,
-                   certifications       = EXCLUDED.certifications,
-                   expert_activities     = EXCLUDED.expert_activities,
-                   awards                = EXCLUDED.awards,
-                   summary_status        = 'pending',
-                   summary_attempt_count = 0,
-                   summary_lease_expires_at = NULL,
-                   updated_at            = now()""",
-            (person_id, *dates, bool(profile_row and profile_row["context"]), certs_json, expert_activities, awards),
-        )
-    else:
-        conn.execute(
-            """INSERT INTO final.person_profile
-                 (person_id, career_started_on, joined_company_on, has_source_profile, certifications, expert_activities, awards,
-                  summary_status, summary_attempt_count, updated_at)
-               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
-               ON CONFLICT (person_id) DO UPDATE
-               SET career_started_on    = EXCLUDED.career_started_on,
-                   joined_company_on    = EXCLUDED.joined_company_on,
-                   has_source_profile   = final.person_profile.has_source_profile OR EXCLUDED.has_source_profile,
-                   certifications       = EXCLUDED.certifications,
-                   expert_activities     = EXCLUDED.expert_activities,
-                   awards                = EXCLUDED.awards,
-                   summary_status        = CASE
-                       WHEN final.person_profile.summary IS NULL
-                         OR final.person_profile.certifications IS DISTINCT FROM EXCLUDED.certifications
-                         OR final.person_profile.expert_activities IS DISTINCT FROM EXCLUDED.expert_activities
-                         OR final.person_profile.awards IS DISTINCT FROM EXCLUDED.awards
-                       THEN 'pending'
-                       ELSE final.person_profile.summary_status
-                   END,
-                   summary_attempt_count = CASE
-                       WHEN final.person_profile.summary IS NULL
-                         OR final.person_profile.certifications IS DISTINCT FROM EXCLUDED.certifications
-                         OR final.person_profile.expert_activities IS DISTINCT FROM EXCLUDED.expert_activities
-                         OR final.person_profile.awards IS DISTINCT FROM EXCLUDED.awards
-                       THEN 0
-                       ELSE final.person_profile.summary_attempt_count
-                   END,
-                   updated_at            = now()""",
-            (person_id, *dates, bool(profile_row and profile_row["context"]), certs_json, expert_activities, awards),
-        )
+    career_started_on = parse_rds_date(meta.get("start_year"))
+    joined_company_on = parse_rds_date(meta.get("ax_start_year"))
+    # 원천 문구나 날짜는 RDS에 반영하지만, 모델이 보는 보유 여부가 같으면 요약을 유지한다.
+    previous_evidence = tuple(bool(row[key]) for key in ("certifications", "expert_activities", "awards"))
+    evidence = (bool(certs), bool(expert_activities), bool(awards))
+    requeue = mark_summary_pending or force_resummarize or (bool(context) and previous_evidence != evidence)
+    conn.execute(
+        """INSERT INTO final.person_profile AS fp
+               (person_id, career_started_on, joined_company_on, has_source_profile,
+                certifications, expert_activities, awards)
+           VALUES (%(person_id)s, %(career_started_on)s, %(joined_company_on)s, %(has_source)s, %(certs)s::jsonb,
+                   %(activities)s, %(awards)s)
+           ON CONFLICT (person_id) DO UPDATE
+           SET career_started_on        = CASE WHEN %(has_source)s THEN EXCLUDED.career_started_on ELSE fp.career_started_on END,
+               joined_company_on        = CASE WHEN %(has_source)s THEN EXCLUDED.joined_company_on ELSE fp.joined_company_on END,
+               has_source_profile       = fp.has_source_profile OR EXCLUDED.has_source_profile,
+               certifications           = CASE WHEN %(has_source)s THEN EXCLUDED.certifications ELSE fp.certifications END,
+               expert_activities       = CASE WHEN %(has_source)s THEN EXCLUDED.expert_activities ELSE fp.expert_activities END,
+               awards                  = CASE WHEN %(has_source)s THEN EXCLUDED.awards ELSE fp.awards END,
+               summary_status           = CASE WHEN %(requeue)s THEN 'pending' ELSE fp.summary_status END,
+               summary_source_hash      = CASE WHEN %(force)s THEN NULL ELSE fp.summary_source_hash END,
+               summary_attempt_count    = CASE WHEN %(requeue)s THEN 0 ELSE fp.summary_attempt_count END,
+               summary_lease_expires_at = CASE WHEN %(requeue)s THEN NULL ELSE fp.summary_lease_expires_at END,
+               summary_last_error       = CASE WHEN %(requeue)s THEN NULL ELSE fp.summary_last_error END,
+               updated_at               = CASE WHEN %(requeue)s THEN now() ELSE fp.updated_at END
+           WHERE %(requeue)s OR (%(has_source)s AND
+                 (NOT fp.has_source_profile OR
+                 (fp.career_started_on, fp.joined_company_on, fp.certifications, fp.expert_activities, fp.awards) IS DISTINCT FROM
+                 (EXCLUDED.career_started_on, EXCLUDED.joined_company_on,
+                  EXCLUDED.certifications, EXCLUDED.expert_activities, EXCLUDED.awards)))""",
+        {
+            "person_id": person_id, "certs": json.dumps(certs, ensure_ascii=False),
+            "career_started_on": career_started_on, "joined_company_on": joined_company_on,
+            "activities": expert_activities, "awards": awards, "has_source": bool(context),
+            "requeue": requeue, "force": force_resummarize,
+        },
+    )
     return True
 
 
 def backfill_person_profiles(db, *, force_resummarize: bool = False) -> dict:
-    """현재 RDS identity.person 전체를 대상으로 final.person_profile을 채우고 요약 대기 상태로 둔다."""
-    with db.transaction() as conn:
+    """기존 인물을 작은 배치로 읽고 접수·승인과 동일한 인물 단위 잠금으로 반영한다."""
+    with db.transaction(write=False) as conn:
         if not has_person_profile_table(conn):
             return {"synced": 0, "pending": 0, "table_ready": False}
-        people = [
-            row["person_id"]
-            for row in conn.execute("SELECT person_id FROM identity.person ORDER BY person_id").fetchall()
-        ]
-        synced = 0
-        for person_id in people:
-            if sync_person_profile_from_db(conn, person_id, mark_summary_pending=force_resummarize):
-                synced += 1
+
+    synced = 0
+    after_person_id = ""
+    while True:
+        with db.transaction(write=False) as conn:
+            people = conn.execute(
+                "SELECT person_id FROM identity.person WHERE person_id > %s ORDER BY person_id LIMIT 100",
+                (after_person_id,),
+            ).fetchall()
+        if not people:
+            break
+        for row in people:
+            person_id = row["person_id"]
+            with db.transaction() as conn:
+                conn.execute("SELECT 1 FROM jev_api.profiles WHERE person_id = %s FOR UPDATE", (person_id,))
+                if _sync_person_profile(conn, person_id, False, force_resummarize):
+                    synced += 1
+        after_person_id = people[-1]["person_id"]
+
+    with db.transaction(write=False) as conn:
         pending = conn.execute(
             "SELECT COUNT(*) AS cnt FROM final.person_profile WHERE summary_status = 'pending'"
         ).fetchone()["cnt"]
@@ -216,7 +214,7 @@ def build_summary_input(conn, person_id: str) -> dict:
              LEFT JOIN master.domain dom_p ON dom_p.domain_id = proj.domain_id
              LEFT JOIN master.domain dom_c ON dom_c.domain_id = cli.domain_id
             WHERE p.person_id = %s
-            ORDER BY p.period_end DESC NULLS LAST, p.period_start DESC NULLS LAST""",
+            ORDER BY p.period_end DESC NULLS LAST, p.period_start DESC NULLS LAST, p.participation_id""",
         (person_id,),
     ).fetchall()
     skills = conn.execute(
@@ -224,7 +222,7 @@ def build_summary_input(conn, person_id: str) -> dict:
              FROM final.person_tech pt
              JOIN master.tech t ON t.tech_id = pt.tech_id
             WHERE pt.person_id = %s
-            ORDER BY pt.project_count DESC, t.name ASC""",
+            ORDER BY pt.project_count DESC, t.name ASC, t.tech_id""",
         (person_id,),
     ).fetchall()
 
@@ -298,45 +296,58 @@ def call_openai_summary(summary_input: dict, *, model: str, timeout: float = 30.
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("OpenAI 응답에 choices가 없습니다.")
-    content = (choices[0].get("message") or {}).get("content") or ""
+    choice = choices[0]
+    if choice.get("finish_reason") != "stop":
+        raise RuntimeError("OpenAI 요약이 정상적으로 완료되지 않았습니다.")
+    content = (choice.get("message") or {}).get("content") or ""
     lines = [line.strip() for line in content.splitlines() if line.strip()]
-    if not lines:
-        raise RuntimeError("OpenAI 요약 결과가 비어 있습니다.")
-    return "\n".join(lines[:3])
+    if len(lines) != 3 or any(re.match(r"^(?:[-*•] |\d+[.)] )", line) for line in lines):
+        raise RuntimeError("OpenAI 요약은 번호나 불릿 없이 3줄이어야 합니다.")
+    return "\n".join(lines)
 
 
 def _claim_next_summary(db) -> dict | None:
     with db.transaction() as conn:
         if not has_person_profile_table(conn):
             return None
+        conn.execute(
+            """UPDATE final.person_profile
+                  SET summary_status = 'failed', summary_lease_expires_at = NULL,
+                      summary_last_error = 'summary lease expired', updated_at = now()
+                WHERE summary_status = 'processing' AND summary_lease_expires_at <= clock_timestamp()
+                  AND summary_attempt_count >= %s""",
+            (MAX_SUMMARY_ATTEMPTS,),
+        )
         row = conn.execute(
             """WITH picked AS (
                    SELECT person_id
                      FROM final.person_profile
                     WHERE summary_attempt_count < %s
                       AND (
-                          summary_status = 'pending'
-                          OR (summary_status = 'processing' AND summary_lease_expires_at < now())
+                          (summary_status = 'pending' AND
+                           (summary_attempt_count = 0 OR updated_at <= statement_timestamp() - %s::interval))
+                          OR (summary_status = 'processing' AND summary_lease_expires_at <= clock_timestamp())
                       )
-                    ORDER BY updated_at ASC
+                    ORDER BY updated_at, person_id
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                )
                UPDATE final.person_profile fp
                   SET summary_status           = 'processing',
-                      summary_lease_expires_at = now() + %s::interval,
+                      summary_lease_expires_at = clock_timestamp() + %s::interval,
                       summary_attempt_count    = fp.summary_attempt_count + 1
                  FROM picked
                 WHERE fp.person_id = picked.person_id
-               RETURNING fp.person_id, fp.summary, fp.summary_source_hash, fp.summary_attempt_count""",
-            (MAX_SUMMARY_ATTEMPTS, SUMMARY_LEASE_INTERVAL),
+               RETURNING fp.person_id, fp.summary, fp.summary_source_hash,
+                         fp.summary_attempt_count, fp.summary_lease_expires_at""",
+            (MAX_SUMMARY_ATTEMPTS, SUMMARY_RETRY_INTERVAL, SUMMARY_LEASE_INTERVAL),
         ).fetchone()
         return dict(row) if row is not None else None
 
 
 def process_next_profile_summary(db, *, call_llm=None) -> bool:
-    """대기 중인 인물 요약 1건을 비동기로 처리한다. 처리한 건이 있으면 True."""
-    if call_llm is None and not summary_enabled():
+    """대기 요약 1건을 처리한다. 만료되거나 무효화된 리스의 결과는 버린다."""
+    if not final_sync_enabled() or (call_llm is None and not summary_enabled()):
         return False
 
     claimed = _claim_next_summary(db)
@@ -344,56 +355,52 @@ def process_next_profile_summary(db, *, call_llm=None) -> bool:
         return False
 
     person_id = claimed["person_id"]
+    lease = (person_id, claimed["summary_lease_expires_at"])
     model = summary_model()
     try:
-        with db.transaction(write=False) as conn:
+        with db.transaction(write=False, snapshot=True) as conn:
             summary_input = build_summary_input(conn, person_id)
         source_hash = compute_source_hash(summary_input, model=model)
+        reused = bool(claimed["summary"] and claimed["summary_source_hash"] == source_hash)
+        has_evidence = any(summary_input.values())
+        summary = claimed["summary"] if reused else None
+        if has_evidence and not reused:
+            summary = call_openai_summary(summary_input, model=model) if call_llm is None else call_llm(summary_input)
 
-        if claimed["summary"] and claimed["summary_source_hash"] == source_hash:
-            with db.transaction() as conn:
-                conn.execute(
-                    """UPDATE final.person_profile
-                          SET summary_status           = 'done',
-                              summary_lease_expires_at = NULL,
-                              summary_last_error       = NULL,
-                              updated_at               = now()
-                        WHERE person_id = %s AND summary_status = 'processing'""",
-                    (person_id,),
-                )
-            return True
-
-        llm_fn = call_llm or (lambda payload: call_openai_summary(payload, model=model))
-        summary_text = llm_fn(summary_input)
         with db.transaction() as conn:
-            conn.execute(
+            completion = conn.execute(
                 """UPDATE final.person_profile
                       SET summary                  = %s,
                           summary_source_hash      = %s,
                           summary_model            = %s,
                           summary_prompt_version   = %s,
-                          summary_generated_at     = now(),
+                          summary_generated_at     = CASE WHEN %s THEN summary_generated_at
+                                                               WHEN %s THEN now() END,
                           summary_status           = 'done',
                           summary_attempt_count    = 0,
                           summary_lease_expires_at = NULL,
                           summary_last_error       = NULL,
                           updated_at               = now()
-                    WHERE person_id = %s AND summary_status = 'processing'""",
-                (summary_text, source_hash, model, SUMMARY_PROMPT_VERSION, person_id),
+                    WHERE person_id = %s AND summary_status = 'processing'
+                      AND summary_lease_expires_at = %s AND summary_lease_expires_at > clock_timestamp()""",
+                (summary, source_hash, model, SUMMARY_PROMPT_VERSION, reused, summary is not None, *lease),
             )
-        LOGGER.info("인물 AI 3줄 요약 생성 완료: person_id=%s model=%s", person_id, model)
-        return True
+            if completion.rowcount and has_evidence and not reused:
+                LOGGER.info("인물 AI 3줄 요약 생성 완료: person_id=%s model=%s", person_id, model)
     except Exception as exc:
         next_status = "failed" if claimed["summary_attempt_count"] >= MAX_SUMMARY_ATTEMPTS else "pending"
-        LOGGER.warning("인물 AI 3줄 요약 실패: person_id=%s status=%s err=%s", person_id, next_status, exc)
+        error = str(exc) if type(exc) is RuntimeError else type(exc).__name__
         with db.transaction() as conn:
-            conn.execute(
+            failure = conn.execute(
                 """UPDATE final.person_profile
                       SET summary_status           = %s,
                           summary_lease_expires_at = NULL,
                           summary_last_error       = %s,
                           updated_at               = now()
-                    WHERE person_id = %s AND summary_status = 'processing'""",
-                (next_status, str(exc)[:500], person_id),
+                    WHERE person_id = %s AND summary_status = 'processing'
+                      AND summary_lease_expires_at = %s AND summary_lease_expires_at > clock_timestamp()""",
+                (next_status, error[:500], *lease),
             )
-        return True
+            if failure.rowcount:
+                LOGGER.warning("인물 AI 3줄 요약 실패: person_id=%s status=%s err=%s", person_id, next_status, error)
+    return True
