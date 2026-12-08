@@ -6,6 +6,7 @@ import math
 import os
 import time
 from contextlib import closing
+from threading import Event, Thread
 from uuid import uuid4
 
 from jev_loop import prompts
@@ -19,6 +20,7 @@ from jev_loop.run import quiet_dry_run
 from app.db import Database, decode, dsn_from_env, encode, register_alias, with_rules
 from app.rds_resources import load_resources_from_rds
 from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
+from app.services.profile_summary import process_next_profile_summary, summary_enabled
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
 from app.services.refresh import process_next_refresh_job
@@ -235,6 +237,17 @@ def touch_heartbeat(path=None):
         LOGGER.warning("워커 heartbeat 파일 갱신 실패", exc_info=False)
 
 
+def run_profile_summaries(db, stopping):
+    """모델 호출이 정규화·갱신 작업과 heartbeat를 지연시키지 않도록 별도로 처리한다."""
+    while not stopping.is_set():
+        try:
+            if process_next_profile_summary(db):
+                continue
+        except Exception:
+            LOGGER.exception("인물 요약 대기열 처리 실패")
+        stopping.wait(1)
+
+
 def run_normalizer(db, *, dry_run, once, strict_period=False):
     from app.s3_source import make_s3_client, s3_scan_config, scan_s3_prefix
 
@@ -253,6 +266,11 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
             "S3 원천 자동 스캔 활성화: s3://%s/%s (주기 %d초)",
             scan_cfg["bucket"], scan_cfg["prefix"], scan_cfg["interval_seconds"],
         )
+    summary_stopping = Event()
+    summary_worker = None
+    if not dry_run and not once and summary_enabled():
+        summary_worker = Thread(target=run_profile_summaries, args=(db, summary_stopping))
+        summary_worker.start()
     try:
         while True:
             touch_heartbeat()
@@ -285,15 +303,15 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
                 continue
             if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue
-            if not dry_run:
-                from app.services.profile_summary import process_next_profile_summary
-
-                if process_next_profile_summary(db):
-                    continue
             if once:
+                if not dry_run and process_next_profile_summary(db):
+                    continue
                 return
             time.sleep(1)
     finally:
+        if summary_worker is not None:
+            summary_stopping.set()
+            summary_worker.join()
         if s3_client is not None:
             s3_client.close()
 

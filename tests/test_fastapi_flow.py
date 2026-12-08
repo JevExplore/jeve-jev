@@ -19,6 +19,9 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
     from app.rds_resources import load_resources_from_rds
     from app.s3_source import poll_sqs
     from app.services.normalization import ingest_profile
+    from app.services.profile_summary import (
+        MAX_SUMMARY_ATTEMPTS, process_next_profile_summary, sync_person_profile_from_db,
+    )
     from app.services.master_refresh import claim_master_jobs, enqueue_master_refresh_jobs, process_next_master_refresh
     from app.workers import WorkerResources, api_mode, master_check_interval, claim_job, database_from_env, finish_job, process_next
 else:
@@ -150,6 +153,7 @@ def _reset_test_state(conn):
     conn.execute("DELETE FROM work.career WHERE row_id LIKE 'V999%%'")
     conn.execute('DELETE FROM source."row" WHERE person_id = ANY(%s)', (list(TEST_PERSONS),))
     conn.execute("DELETE FROM ops.outbox WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM final.person_profile WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute("DELETE FROM identity.person WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute(
         """DELETE FROM ops.refresh_job
@@ -218,6 +222,75 @@ class FastApiFlow(unittest.TestCase):
         return self.client.post(f"/reviews/{card['task_id']}/decision", json={
             "decision_revision": card["decision_revision"], "actor": "reviewer", **values,
         })
+
+    def test_profile_only_update_is_published_and_checks_revision_without_enqueuing_projects(self):
+        initial = self.submit(FIRST_ROW)
+        updated_profile = dict(profile(FIRST_ROW), certifications=["AWS"], awards="포상")
+        update = self.client.put(PROFILE_PATH, json=updated_profile, headers={"If-Match": str(initial["profile_revision"])})
+        self.assertEqual(update.status_code, 202, update.text)
+        self.assertEqual(update.json()["job_ids"], [])
+        self.assertEqual(update.json()["profile_revision"], initial["profile_revision"] + 1)
+        stale = self.client.put(PROFILE_PATH, json=profile(FIRST_ROW), headers={"If-Match": str(initial["profile_revision"])})
+        self.assertEqual(stale.status_code, 412)
+        with self.db.transaction(write=False) as conn:
+            detail = conn.execute(
+                "SELECT certifications, awards FROM final.person_profile WHERE person_id = %s", (PERSON_ID,),
+            ).fetchone()
+        self.assertEqual(detail["certifications"][0]["cert_name"], "AWS")
+        self.assertEqual(detail["awards"], "포상")
+
+    def test_old_summary_worker_cannot_overwrite_a_reclaimed_lease(self):
+        ingest_profile(self.db, dict(profile(), awards="이전 포상"))
+
+        def finish_old_input(payload):
+            self.assertEqual(payload["awards"], "이전 포상")
+            ingest_profile(self.db, dict(profile(), awards="최근 포상"))
+            from app.services.profile_summary import _claim_next_summary
+
+            new_work = _claim_next_summary(self.db)
+            self.assertEqual(new_work["person_id"], PERSON_ID)
+            with self.db.transaction(write=False) as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT awards FROM final.person_profile WHERE person_id = %s", (PERSON_ID,),
+                ).fetchone()["awards"], "최근 포상")
+            return "이전 요약"
+
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=finish_old_input))
+        with self.db.transaction(write=False) as conn:
+            saved = conn.execute(
+                "SELECT summary, summary_status FROM final.person_profile WHERE person_id = %s", (PERSON_ID,),
+            ).fetchone()
+        self.assertEqual(saved, {"summary": None, "summary_status": "processing"})
+
+    def test_summary_reuses_identical_input_and_force_recomputes(self):
+        ingest_profile(self.db, dict(profile(), awards="포상"))
+        model = Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
+        with self.db.transaction() as conn:
+            sync_person_profile_from_db(conn, PERSON_ID, mark_summary_pending=True)
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
+        self.assertEqual(model.call_count, 1)
+        with self.db.transaction() as conn:
+            sync_person_profile_from_db(conn, PERSON_ID, force_resummarize=True)
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
+        self.assertEqual(model.call_count, 2)
+
+    def test_last_expired_summary_lease_is_marked_failed(self):
+        ingest_profile(self.db, dict(profile(), awards="포상"))
+        with self.db.transaction() as conn:
+            conn.execute(
+                """UPDATE final.person_profile SET summary_status = 'processing', summary_attempt_count = %s,
+                          summary_lease_expires_at = now() - interval '1 second' WHERE person_id = %s""",
+                (MAX_SUMMARY_ATTEMPTS, PERSON_ID),
+            )
+        model = Mock()
+        self.assertFalse(process_next_profile_summary(self.db, call_llm=model))
+        model.assert_not_called()
+        with self.db.transaction(write=False) as conn:
+            saved = conn.execute(
+                "SELECT summary_status FROM final.person_profile WHERE person_id = %s", (PERSON_ID,),
+            ).fetchone()
+        self.assertEqual(saved["summary_status"], "failed")
 
     def test_only_changed_row_runs_and_review_updates_merged_participation(self):
         initial = self.submit(FIRST_ROW)
