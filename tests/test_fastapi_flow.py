@@ -150,6 +150,7 @@ def _reset_test_state(conn):
     conn.execute("DELETE FROM work.career WHERE row_id LIKE 'V999%%'")
     conn.execute('DELETE FROM source."row" WHERE person_id = ANY(%s)', (list(TEST_PERSONS),))
     conn.execute("DELETE FROM ops.outbox WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
+    conn.execute("DELETE FROM final.person_profile WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute("DELETE FROM identity.person WHERE person_id = ANY(%s)", (list(TEST_PERSONS),))
     conn.execute(
         """DELETE FROM ops.refresh_job

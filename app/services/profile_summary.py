@@ -4,7 +4,7 @@
   final.person_profile의 summary_status를 'pending'으로 표시해 워커가 비동기로 처리한다.
 - 입력 해시(source_hash = 프롬프트 버전 + 모델 + 확정 이력/기술 + 자격/전문활동/포상)가 같으면
   LLM을 다시 부르지 않고 건너뛴다.
-- 요약 입력과 출력에는 실명·사번 등 개인식별정보를 넣지 않는다.
+- 외부 모델에는 역할·도메인·기술과 프로필 보유 여부만 전달한다.
 """
 
 from __future__ import annotations
@@ -17,10 +17,11 @@ import urllib.error
 import urllib.request
 
 from app.db import decode
+from app.services.rds_sync import parse_rds_date
 
 LOGGER = logging.getLogger(__name__)
 
-SUMMARY_PROMPT_VERSION = "v1"
+SUMMARY_PROMPT_VERSION = "v2"
 DEFAULT_SUMMARY_MODEL = "gpt-6-luna"
 MAX_SUMMARY_ATTEMPTS = 3
 SUMMARY_LEASE_INTERVAL = "5 minutes"
@@ -28,13 +29,14 @@ OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 
 SYSTEM_PROMPT = """\
 너는 IT 컨설팅·SI 인재 역량 프로필을 간결하게 요약하는 어시스턴트다.
-주어진 확정 프로젝트 이력, 보유 기술, 자격증, 전문활동, 포상 데이터만을 근거로 인물의 핵심 강점을 정확히 3줄(3문장) 한국어로 요약한다.
+주어진 확정 참여의 역할·도메인·기간, 보유 기술 및 프로필 보유 여부만을 근거로 인물의 핵심 강점을 정확히 3줄(3문장) 한국어로 요약한다.
 
 규칙:
 1. 반드시 줄바꿈으로 구분된 3줄(각 1문장)으로만 답한다. 번호·불릿(-, 1.)은 붙이지 않는다.
 2. 이름, 사번, 나이 등 개인식별정보를 절대 적지 않는다.
 3. 입력 데이터에 없는 사실이나 성과 수치를 추측해 지어내지 않는다.
-4. 1줄: 경력 연차·주요 도메인·핵심 역할, 2줄: 대표 프로젝트·보유 핵심 기술 강점, 3줄: 자격증·전문활동·포상 등 차별화 포인트(해당 항목이 없으면 경력·기술 기반 종합 강점).
+4. 1줄에는 도메인과 역할, 2줄에는 확인된 기술 강점, 3줄에는 확인된 프로필 보유 항목을 우선 요약한다.
+5. 근거가 빠진 항목은 추정하지 말고 확인된 내용으로 채운다. 참여 기간을 합산해 총 경력 연차를 계산하지 않는다.
 """
 
 
@@ -113,30 +115,37 @@ def sync_person_profile_from_db(conn, person_id: str, *, mark_summary_pending: b
     ).fetchone()
     meta = decode(profile_row["context"]) if (profile_row and profile_row["context"]) else {}
     certs, expert_activities, awards = extract_profile_fields(meta)
+    dates = (parse_rds_date(meta.get("start_year")), parse_rds_date(meta.get("ax_start_year")))
     certs_json = json.dumps(certs, ensure_ascii=False, sort_keys=True)
 
     if mark_summary_pending:
         conn.execute(
             """INSERT INTO final.person_profile
-                 (person_id, certifications, expert_activities, awards, summary_status, summary_attempt_count, updated_at)
-               VALUES (%s, %s::jsonb, %s, %s, 'pending', 0, now())
+                 (person_id, career_started_on, joined_company_on, certifications, expert_activities, awards,
+                  summary_status, summary_attempt_count, updated_at)
+               VALUES (%s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
                ON CONFLICT (person_id) DO UPDATE
-               SET certifications        = EXCLUDED.certifications,
+               SET career_started_on    = EXCLUDED.career_started_on,
+                   joined_company_on    = EXCLUDED.joined_company_on,
+                   certifications       = EXCLUDED.certifications,
                    expert_activities     = EXCLUDED.expert_activities,
                    awards                = EXCLUDED.awards,
                    summary_status        = 'pending',
                    summary_attempt_count = 0,
                    summary_lease_expires_at = NULL,
                    updated_at            = now()""",
-            (person_id, certs_json, expert_activities, awards),
+            (person_id, *dates, certs_json, expert_activities, awards),
         )
     else:
         conn.execute(
             """INSERT INTO final.person_profile
-                 (person_id, certifications, expert_activities, awards, summary_status, summary_attempt_count, updated_at)
-               VALUES (%s, %s::jsonb, %s, %s, 'pending', 0, now())
+                 (person_id, career_started_on, joined_company_on, certifications, expert_activities, awards,
+                  summary_status, summary_attempt_count, updated_at)
+               VALUES (%s, %s, %s, %s::jsonb, %s, %s, 'pending', 0, now())
                ON CONFLICT (person_id) DO UPDATE
-               SET certifications        = EXCLUDED.certifications,
+               SET career_started_on    = EXCLUDED.career_started_on,
+                   joined_company_on    = EXCLUDED.joined_company_on,
+                   certifications       = EXCLUDED.certifications,
                    expert_activities     = EXCLUDED.expert_activities,
                    awards                = EXCLUDED.awards,
                    summary_status        = CASE
@@ -156,7 +165,7 @@ def sync_person_profile_from_db(conn, person_id: str, *, mark_summary_pending: b
                        ELSE final.person_profile.summary_attempt_count
                    END,
                    updated_at            = now()""",
-            (person_id, certs_json, expert_activities, awards),
+            (person_id, *dates, certs_json, expert_activities, awards),
         )
     return True
 
@@ -181,23 +190,15 @@ def backfill_person_profiles(db, *, force_resummarize: bool = False) -> dict:
 
 
 def build_summary_input(conn, person_id: str) -> dict:
-    """확정 데이터(final.*) + 비정규화 프로필에서 실명을 제외한 요약 입력 JSON을 만든다."""
-    person = conn.execute(
-        "SELECT start_year, ax_start_year FROM identity.person WHERE person_id = %s",
-        (person_id,),
-    ).fetchone()
+    """원천 서술이나 고객·프로젝트명이 없는 요약 입력을 구성한다."""
     profile = conn.execute(
         "SELECT certifications, expert_activities, awards FROM final.person_profile WHERE person_id = %s",
         (person_id,),
     ).fetchone()
     participations = conn.execute(
         """SELECT p.pre_hire,
-                  p.period_start,
-                  p.period_end,
                   p.duration_months,
                   p.period_end_type,
-                  proj.name AS project_name,
-                  cli.name AS client_name,
                   COALESCE(dom_p.name, dom_c.name) AS domain_name,
                   COALESCE(
                       (SELECT array_agg(DISTINCT r.name ORDER BY r.name)
@@ -226,16 +227,10 @@ def build_summary_input(conn, person_id: str) -> dict:
     ).fetchall()
 
     return {
-        "career_start_date": person["start_year"].isoformat() if (person and person["start_year"]) else None,
-        "company_join_date": person["ax_start_year"].isoformat() if (person and person["ax_start_year"]) else None,
         "participations": [
             {
-                "project": row["project_name"],
-                "client": row["client_name"],
                 "domain": row["domain_name"],
                 "roles": list(row["roles"] or []),
-                "period_start": row["period_start"].isoformat() if row["period_start"] else None,
-                "period_end": row["period_end"].isoformat() if row["period_end"] else None,
                 "duration_months": row["duration_months"],
                 "ongoing": row["period_end_type"] == "planned",
                 "pre_hire": bool(row["pre_hire"]),
@@ -251,9 +246,9 @@ def build_summary_input(conn, person_id: str) -> dict:
             }
             for row in skills
         ],
-        "certifications": (profile["certifications"] if (profile and profile["certifications"]) else []),
-        "expert_activities": profile["expert_activities"] if profile else None,
-        "awards": profile["awards"] if profile else None,
+        "has_certifications": bool(profile and profile["certifications"]),
+        "has_expert_activities": bool(profile and profile["expert_activities"]),
+        "has_awards": bool(profile and profile["awards"]),
     }
 
 
@@ -278,8 +273,8 @@ def call_openai_summary(summary_input: dict, *, model: str, timeout: float = 30.
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(summary_input, ensure_ascii=False)},
             ],
-            "temperature": 0.2,
-            "max_tokens": 400,
+            "reasoning_effort": "none",
+            "max_completion_tokens": 400,
         },
         ensure_ascii=False,
     ).encode("utf-8")
@@ -287,18 +282,16 @@ def call_openai_summary(summary_input: dict, *, model: str, timeout: float = 30.
     request = urllib.request.Request(
         OPENAI_API_URL,
         data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
+    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"OpenAI HTTP {err.code}: {detail}") from err
+        err.close()
+        raise RuntimeError(f"OpenAI HTTP {err.code}") from err
 
     choices = data.get("choices") or []
     if not choices:
