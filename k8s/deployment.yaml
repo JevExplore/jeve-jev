@@ -36,10 +36,14 @@ spec:
             # 12/02 초기 200명(4,300행) jev_api 적재 및 final.* 100% 대조 완료 후 "true"로 전환 (#55)
             - { name: JEVE_SYNC_FINAL_RDS, value: "true" }
             - { name: JEVE_S3_SCAN_PREFIX, value: "n_data/n_raw/" }
+            # 비밀값은 이 컨테이너가 읽는 키만 넣음 (#93). API는 Jev·OpenAI를 부르지 않음
+            # DATABASE_URL에 계정·포트·DB 이름이 다 들어 있어 PG* 키는 안 씀 (app/db.py dsn_from_env)
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: app-secrets, key: INTERNAL_API_TOKEN } }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: rds-credentials, key: DATABASE_URL } }
           envFrom:
             - configMapRef: { name: s3-config }
-            - secretRef: { name: app-secrets }
-            - secretRef: { name: rds-credentials }
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -82,10 +86,16 @@ spec:
             - { name: JEVE_S3_SCAN_INTERVAL_SECONDS, value: "30" }
             - { name: JEVE_PROFILE_SUMMARY_ENABLED,  value: "true" }
             - { name: JEVE_SUMMARY_MODEL,            value: "gpt-6-luna" }
+            # 워커는 정규화 판정(Jev), 프로필 요약(OpenAI), DB만 씀 (#93). 내부 토큰은 안 읽음
+            - name: JEV_API_KEY
+              valueFrom: { secretKeyRef: { name: app-secrets, key: JEV_API_KEY } }
+            # 키가 없으면 요약만 건너뛰고 정규화 워커는 계속 실행
+            - name: OPENAI_API_KEY
+              valueFrom: { secretKeyRef: { name: app-secrets, key: OPENAI_API_KEY, optional: true } }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: rds-credentials, key: DATABASE_URL } }
           envFrom:
             - configMapRef: { name: s3-config }
-            - secretRef: { name: app-secrets }
-            - secretRef: { name: rds-credentials }
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
