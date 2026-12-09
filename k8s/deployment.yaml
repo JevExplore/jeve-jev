@@ -89,8 +89,9 @@ spec:
             # 워커는 정규화 판정(Jev), 프로필 요약(OpenAI), DB만 씀 (#93). 내부 토큰은 안 읽음
             - name: JEV_API_KEY
               valueFrom: { secretKeyRef: { name: app-secrets, key: JEV_API_KEY } }
+            # 키가 없으면 요약만 건너뛰고 정규화 워커는 계속 실행
             - name: OPENAI_API_KEY
-              valueFrom: { secretKeyRef: { name: app-secrets, key: OPENAI_API_KEY } }
+              valueFrom: { secretKeyRef: { name: app-secrets, key: OPENAI_API_KEY, optional: true } }
             - name: DATABASE_URL
               valueFrom: { secretKeyRef: { name: rds-credentials, key: DATABASE_URL } }
           envFrom:
