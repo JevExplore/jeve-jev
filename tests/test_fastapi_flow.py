@@ -57,6 +57,7 @@ FIRST_ROW = dict(ROW, role="PM", tech="Java")
 SECOND_ROW = dict(FIRST_ROW, row_id="V9999-002", period="20240701 - 20240831")
 PROFILE_PATH = "/normalization/profiles/" + PERSON_ID
 PARTICIPATIONS_PATH = f"/normalization/people/{PERSON_ID}/participations"
+SUMMARY_AWARD = "- 2023년 올해의 PL (2023-11-06 / 사내)"
 
 
 def profile(*rows):
@@ -242,10 +243,10 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(detail["awards"], "포상")
 
     def test_old_summary_worker_cannot_overwrite_a_reclaimed_lease(self):
-        ingest_profile(self.db, dict(profile(), awards="이전 포상"))
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
 
         def finish_old_input(payload):
-            self.assertTrue(payload["has_awards"])
+            self.assertEqual(payload["awards"], [{"title": "올해의 PL", "year": 2023}])
             ingest_profile(self.db, profile())
             from app.services.profile_summary import _claim_next_summary
 
@@ -271,7 +272,7 @@ class FastApiFlow(unittest.TestCase):
             "project": [],
             "certifications": ["원천 자격명"],
             "expert_activities": "원천 전문활동 문구",
-            "awards": "원천 포상 문구",
+            "awards": SUMMARY_AWARD + "\n  - 원천 포상 설명",
         })
         with self.db.transaction(write=False) as conn:
             dates = conn.execute(
@@ -283,16 +284,18 @@ class FastApiFlow(unittest.TestCase):
             "career_started_on": datetime.date(2018, 7, 1), "joined_company_on": None,
         })
         self.assertEqual(model_input, {
-            "participations": [], "skills": [], "has_certifications": True,
-            "has_expert_activities": True, "has_awards": True,
+            "participations": [], "skills": [],
+            "certifications": [{"name": "원천 자격명", "year": None}],
+            "awards": [{"title": "올해의 PL", "year": 2023}],
         })
 
     def test_profile_edits_with_same_summary_evidence_keep_completed_summary(self):
-        ingest_profile(self.db, dict(profile(), awards="기존 포상"))
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
         model = Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")
         self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
 
-        ingest_profile(self.db, dict(profile(), start_year="20190101", awards="수정된 포상"))
+        edited_awards = SUMMARY_AWARD + "\n  - 수정된 포상 설명"
+        ingest_profile(self.db, dict(profile(), start_year="20190101", awards=edited_awards))
         with self.db.transaction() as conn:
             rebuild_participations(conn, PERSON_ID)
             saved = conn.execute(
@@ -301,10 +304,15 @@ class FastApiFlow(unittest.TestCase):
             ).fetchone()
 
         self.assertEqual(saved, {
-            "summary_status": "done", "awards": "수정된 포상", "career_started_on": datetime.date(2019, 1, 1),
+            "summary_status": "done", "awards": edited_awards, "career_started_on": datetime.date(2019, 1, 1),
         })
         self.assertFalse(process_next_profile_summary(self.db, call_llm=model))
         self.assertEqual(model.call_count, 1)
+
+        newer_award = "- 2024년 우수 프로젝트상 (2024-12-01 / 사내)"
+        ingest_profile(self.db, dict(profile(), start_year="20190101", awards=newer_award + "\n" + edited_awards))
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
+        self.assertEqual(model.call_args.args[0]["awards"], [{"title": "우수 프로젝트상", "year": 2024}])
 
     def test_backfill_marks_source_availability_only_after_snapshot_is_received(self):
         with self.db.transaction() as conn:
@@ -340,7 +348,7 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(saved, {"summary_status": "pending", "summary_attempt_count": 0})
 
     def test_summary_retry_waits_after_temporary_provider_failure(self):
-        ingest_profile(self.db, dict(profile(), awards="포상"))
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
         model = Mock(side_effect=[RuntimeError("OpenAI HTTP 429"), "첫 줄\n둘째 줄\n셋째 줄"])
         self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
         self.assertFalse(process_next_profile_summary(self.db, call_llm=model))
@@ -354,7 +362,7 @@ class FastApiFlow(unittest.TestCase):
         self.assertEqual(model.call_count, 2)
 
     def test_summary_reuses_identical_input_and_force_recomputes(self):
-        ingest_profile(self.db, dict(profile(), awards="포상"))
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
         model = Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")
         self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
         with self.db.transaction() as conn:

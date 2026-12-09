@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from app.services.profile_summary import (
     SUMMARY_PROMPT_VERSION,
+    _summary_profile_items,
     call_openai_summary,
     compute_source_hash,
     extract_profile_fields,
@@ -44,13 +45,27 @@ class ProfileSummaryUnitTest(unittest.TestCase):
         self.assertIsNone(activities)
         self.assertIsNone(awards)
 
+    def test_summary_selects_the_latest_named_items_without_source_details(self):
+        items = _summary_profile_items(
+            ["날짜 없는 자격", {"cert_name": "AWS SAA", "issuer": "AWS", "acquired_date": "2021-05-01"},
+             {"name": "ITIL Foundation", "acquiredDate": "2024-08-15"}],
+            "- 2023년 올해의 PL (2023-11-06 / 사내)\n  - 2026년 사업 내용\n"
+            "- 2023년 기술상 (2023-05-01 / 사내)\n- 2021년 이전 포상",
+        )
+        self.assertEqual(items, {
+            "certifications": [{"name": "ITIL Foundation", "year": 2024}],
+            "awards": [{"title": "올해의 PL", "year": 2023}],
+        })
+        self.assertEqual(_summary_profile_items(None, "포상 원문"), {"certifications": [], "awards": []})
+
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
     @patch("app.services.profile_summary.urllib.request.urlopen")
     def test_luna_request_uses_supported_chat_completion_options(self, urlopen):
         urlopen.return_value = io.BytesIO(json.dumps({
             "choices": [{"finish_reason": "stop", "message": {"content": "첫 줄\n둘째 줄\n셋째 줄"}}],
         }).encode())
-        result = call_openai_summary({"has_awards": True}, model="gpt-6-luna")
+        summary_input = {"awards": [{"title": "올해의 PL", "year": 2023}]}
+        result = call_openai_summary(summary_input, model="gpt-6-luna")
 
         request = urlopen.call_args.args[0]
         body = json.loads(request.data)
@@ -58,7 +73,7 @@ class ProfileSummaryUnitTest(unittest.TestCase):
         self.assertEqual(body["max_completion_tokens"], 400)
         self.assertNotIn("max_tokens", body)
         self.assertNotIn("temperature", body)
-        self.assertEqual(json.loads(body["messages"][1]["content"]), {"has_awards": True})
+        self.assertEqual(json.loads(body["messages"][1]["content"]), summary_input)
         self.assertEqual(result, "첫 줄\n둘째 줄\n셋째 줄")
 
     def test_source_hash_changes_on_model_or_input_change(self):
