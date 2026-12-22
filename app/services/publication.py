@@ -1,9 +1,8 @@
 """확정 참여와 GraphDB 전달 이벤트(ops.outbox)를 같은 PostgreSQL 트랜잭션에 기록한다."""
 
-from jev_loop.participation import build_participations, is_approved
-
 from app.db import decode, encode
 from app.services.rds_sync import sync_final_participations
+from jev_loop.participation import build_participations, is_approved
 
 
 def rebuild_participations(connection, person_id):

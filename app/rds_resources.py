@@ -1,8 +1,7 @@
 """RDS master.* 및 dictionary.* 테이블에서 정규화 리소스(마스터·사전)를 로드한다."""
+from app.db import DICTIONARY_BRANCH, LATEST_RULES_SQL
 from jev_loop.client_project import build_client_project_masters
 from jev_loop.project_row import CLIENT_PROJECT
-
-from app.db import DICTIONARY_BRANCH, LATEST_RULES_SQL
 
 
 def _fmt_date(value):

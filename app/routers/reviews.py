@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.services import reviews
 
-
 router = APIRouter(prefix="/reviews", tags=["reviews"])
 
 # 여러 번 받는 조건 값 하나의 길이 제한

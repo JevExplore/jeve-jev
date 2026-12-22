@@ -8,7 +8,6 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS jev_api;
 

@@ -9,10 +9,10 @@ import json
 from collections import Counter
 
 from ..constants import UNSURE_LABEL
+from ..decision import apply_answer, needs_recheck
 from ..master import Master
 from ..models.jev import JevJudge, JudgeError
 from ..paths import DICT_DIR, MASTER_DIR, OUTPUT_DIR, RAW_DIR
-from ..decision import apply_answer, needs_recheck
 
 RESULT_PATH = OUTPUT_DIR / "experiments" / "role_pick.json"
 
@@ -86,7 +86,7 @@ def main() -> None:
             raw, out = people[pid]
             results.append(_ask(judge, roles, master, raw, out, target["row_id"], [c["id"] for c in target["candidates"]]))
     except JudgeError as error:
-        raise SystemExit("실패: {}".format(error))
+        raise SystemExit("실패: {}".format(error)) from error
 
     RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with RESULT_PATH.open("w", encoding="utf-8") as f:

@@ -2,12 +2,11 @@
 import re
 
 from app.db import decode, encode
-from app.services.publication import rebuild_participations
 from app.services.profile_summary import extract_profile_fields, sync_person_profile_from_db
+from app.services.publication import rebuild_participations
 from app.services.rds_sync import final_sync_enabled, sync_person_and_document, sync_source_row
 from jev_loop.data import to_date
 from jev_loop.project_row import CONTEXT_KEYS
-
 
 PERSON_ID = re.compile(r"V[0-9]{4,}")
 ROW_ID = re.compile(r"(V[0-9]{4,})-([0-9]{3,})")

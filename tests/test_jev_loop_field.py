@@ -8,8 +8,8 @@ from jev_loop import prompts
 from jev_loop.data import load_dictionary
 from jev_loop.field_pipeline import candidates, normalize_field, signals, split_clean_pieces
 from jev_loop.jev_client import endpoint
-from jev_loop.prompts import NO_MORE, NOT_APPLICABLE, NOT_LISTED, UNSURE, prompt_text
 from jev_loop.project_row import REASONS, build_review_card, card_context
+from jev_loop.prompts import NO_MORE, NOT_APPLICABLE, NOT_LISTED, UNSURE, prompt_text
 
 CATALOG = {
     "S0041 Java": ("S0041", "언어", "Java"),

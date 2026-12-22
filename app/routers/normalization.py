@@ -4,13 +4,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 
-from jev_loop.participation import is_approved
-
 from app.db import LATEST_RULES_SQL, decode
 from app.schemas import IngestResult, JobStatus, ProfileSnapshot
 from app.services.normalization import ProfileRevisionConflict, SourceConflict, ingest_profile
 from app.services.publication import get_evidence, list_participations
 from app.services.rds_sync import final_sync_enabled
+from jev_loop.participation import is_approved
 
 router = APIRouter(prefix="/normalization", tags=["normalization"])
 
