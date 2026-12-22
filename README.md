@@ -229,7 +229,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 python -m unittest discover -s tests   # Jev 호출 없음
 ```
 
-PR마다 CI가 빈 PostgreSQL 18에 테스트 스키마를 올리고 전체 테스트를 돌립니다. `main`에 머지되면 EKS에 배포하고, 롤아웃이 실패하면 이전 버전으로 되돌립니다.
+PR마다 CI가 빈 PostgreSQL 18에 테스트 스키마를 올리고 전체 테스트를 돌립니다. 배포는 EKS에 올린 뒤 롤아웃이 실패하면 이전 버전으로 되돌립니다. 프로젝트 기간에는 `main`에 머지될 때마다 돌았고, 지금은 수동 실행만 남겨 뒀습니다.
 
 <div align="center">
 

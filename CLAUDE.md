@@ -18,7 +18,7 @@ JevE 과제 6의 **정규화 파이프라인** 저장소 (`JevExplore/jeve-jev`)
 - 기존 `jev_loop/`와 `normalizer/`는 Python 표준 라이브러리만 쓴다. 웹 백엔드 `app/`의 의존성은 범위를 `requirements-api.in`에 적고, 설치·배포는 고정 버전인 `requirements-api.txt`로 한다. 의존성을 바꾸면 `.in`을 고치고 `requirements-api.txt` 맨 위 명령으로 다시 만든다.
 - 데이터(raw, master, 정답), `.env`, `output/`, `cache/`, `docs/`는 커밋하지 않는다. 예시 데이터와 멘토링 자료는 외부 공유 금지
 - **[확정]** 은 팀이 정한 것, **[제안]** 은 합의 전이다. 제안을 확정처럼 쓰지 않는다
-- 모든 작업 브랜치와 PR의 기본 대상 브랜치는 `main`이다(`main` 머지 시 `.github/workflows/deploy.yml`이 dev EKS에 배포한다)
+- 모든 작업 브랜치와 PR의 기본 대상 브랜치는 `main`이다(자동 배포는 꺼 둠. 아래 '레포 정보' 참고)
 
 ## 명령
 
@@ -44,7 +44,7 @@ python3 -m unittest discover -s tests           # 테스트
 ## 레포 정보 (협업)
 
 - 커밋 전 검사: `python -m unittest discover -s tests`
-- `Feat/3-fastApiServer`의 `deploy.yml`은 `main` push에 돈다. 이 브랜치가 `main`에 머지된 뒤부터는 머지가 곧 배포
+- 자동 배포는 꺼 뒀다(AWS를 쓸 수 없음). `main`에 머지해도 배포가 돌지 않고, 배포할 때는 Actions에서 `deploy`를 `main`으로 수동 실행한다
 
 ## 협업 규칙 (JevE 레포 공통)
 
@@ -79,7 +79,7 @@ python3 -m unittest discover -s tests           # 테스트
    - 머지 커밋 제목은 `[타입] 핵심 변경 요약 (#PR번호)` 형식으로 한다 (레포 기본 설정 `PR_TITLE` + `BLANK`와 동일)
    - 머지 커밋 본문은 기본으로 비운다 (PR 본문·체크리스트·CodeRabbit 주석을 복사하지 않음). 변경 축이 여러 개라 부연이 필요할 때만 핵심 1~3줄을 개조식으로 적는다
    - CLI 머지: `gh pr merge <PR번호> --merge --subject "<PR 제목> (#<PR번호>)" --body ""`
-   - `main`에 push되면 배포가 도는 레포가 있다(레포 정보 참고). 그 레포는 머지가 곧 배포다
+   - 머지해도 배포는 돌지 않는다. 자동 배포는 꺼 뒀고, 배포할 때는 Actions에서 `deploy`를 `main`으로 수동 실행한다(레포 정보 참고)
 8. **정리.** 머지 후 연결한 이슈가 닫혔는지 확인한다. `main`으로 옮겨 pull한다. 원격, 로컬 브랜치 삭제는 물어보고 한다
 
 본문은 임시 파일에 쓰고 `--body-file`로 넘긴다.
