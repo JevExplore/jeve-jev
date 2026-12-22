@@ -43,7 +43,7 @@ python3 -m unittest discover -s tests           # 테스트
 
 ## 레포 정보 (협업)
 
-- 커밋 전 검사: `python -m unittest discover -s tests`
+- 커밋 전 검사: `ruff check . && python -m unittest discover -s tests` (ruff는 `pip install -r requirements-dev.txt`)
 - 자동 배포는 꺼 뒀다(AWS를 쓸 수 없음). `main`에 머지해도 배포가 돌지 않고, 배포할 때는 Actions에서 `deploy`를 `main`으로 수동 실행한다
 
 ## 협업 규칙 (JevE 레포 공통)
