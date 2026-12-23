@@ -8,12 +8,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from jev_loop.data import load_env
-
 from app.rds_resources import load_resources_from_rds
 from app.routers.normalization import router as normalization_router
-from app.routers.reviews import admin_router, router as reviews_router
+from app.routers.reviews import admin_router
+from app.routers.reviews import router as reviews_router
 from app.workers import api_mode, database_from_env
+from jev_loop.data import load_env
 
 LOGGER = logging.getLogger(__name__)
 INTERNAL_TOKEN_HEADER = "X-Internal-Token"

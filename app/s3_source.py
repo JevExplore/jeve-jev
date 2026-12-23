@@ -9,7 +9,6 @@ from botocore.exceptions import ClientError
 
 from app.services.normalization import ingest_profile, stale_source_summary
 
-
 logger = logging.getLogger(__name__)
 MISSING_OBJECT_CODES = {"NoSuchKey", "NoSuchVersion", "404"}
 DEFAULT_S3_SCAN_PREFIX = "n_data/n_raw/"

@@ -10,8 +10,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
 from typing import Dict, Optional
+from urllib.parse import urlparse
 
 from ..config import load_env
 from ..constants import JEV_MAX_RETRIES, JEV_RETRY_STATUS, JEV_TIMEOUT_SEC
@@ -151,12 +151,12 @@ class JevJudge:
                     continue
                 detail = error.read().decode("utf-8", "replace")[:1000]
                 if error.code == 401:
-                    raise JudgeError("인증 실패(401). .env의 JEV_API_KEY를 확인하세요.")
+                    raise JudgeError("인증 실패(401). .env의 JEV_API_KEY를 확인하세요.") from error
                 if error.code == 400 and "max_tokens_exceeded" in detail:
-                    raise TokenLimitError("입력 한도 초과: 질문 {}개".format(len(body["questions"])))
-                raise JudgeError("Jev API 오류 {}: {}".format(error.code, detail))
+                    raise TokenLimitError("입력 한도 초과: 질문 {}개".format(len(body["questions"]))) from error
+                raise JudgeError("Jev API 오류 {}: {}".format(error.code, detail)) from error
             except urllib.error.URLError as error:
-                raise JudgeError("Jev API에 연결하지 못했습니다 ({}).".format(error.reason))
+                raise JudgeError("Jev API에 연결하지 못했습니다 ({}).".format(error.reason)) from error
         raise JudgeError("재시도 횟수를 넘겼습니다.")
 
     def summary(self) -> str:

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from normalizer import textnorm
 from normalizer.constants import Method
 from normalizer.master import Master, build_alias_index
-from normalizer.paths import DATA_DIR, MASTER_DIR, RAW_DIR, ROOT
+from normalizer.paths import MASTER_DIR, RAW_DIR, ROOT
 from normalizer.score import GOLD_DIR, score_dirs
 from normalizer.stages import rules
 from normalizer.stages.held_tech import build_held_tech, proficiency

@@ -11,21 +11,23 @@ from jev_loop.run import quiet_dry_run
 from tests.test_jev_loop_project_row import RESOURCES, ROW
 
 if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (find_spec("httpx") or find_spec("httpx2")):
-    from fastapi.testclient import TestClient
-
     from botocore.exceptions import ClientError
+    from fastapi.testclient import TestClient
 
     from app.db import Database, dsn_from_env
     from app.main import create_app
     from app.rds_resources import load_resources_from_rds
     from app.s3_source import poll_sqs
-    from app.services.normalization import ingest_profile
-    from app.services.publication import rebuild_participations
-    from app.services.profile_summary import (
-        MAX_SUMMARY_ATTEMPTS, build_summary_input, process_next_profile_summary, sync_person_profile_from_db,
-    )
     from app.services.master_refresh import claim_master_jobs, enqueue_master_refresh_jobs, process_next_master_refresh
-    from app.workers import WorkerResources, api_mode, master_check_interval, claim_job, database_from_env, finish_job, process_next
+    from app.services.normalization import ingest_profile
+    from app.services.profile_summary import (
+        MAX_SUMMARY_ATTEMPTS,
+        build_summary_input,
+        process_next_profile_summary,
+        sync_person_profile_from_db,
+    )
+    from app.services.publication import rebuild_participations
+    from app.workers import WorkerResources, api_mode, claim_job, database_from_env, finish_job, master_check_interval, process_next
 else:
     TestClient = None
 
@@ -1554,6 +1556,7 @@ class FastApiFlow(unittest.TestCase):
 
     def test_concurrent_rebuild_participations_serializes_cleanly(self):
         import concurrent.futures
+
         from app.services.publication import rebuild_participations
 
         self.submit(FIRST_ROW)

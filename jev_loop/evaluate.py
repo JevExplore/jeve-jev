@@ -77,7 +77,7 @@ def read_jsonl(path):
 
 def evaluate_run(rows_path, as_of="20261201"):
     """jev_loop.run 결과(행, 참여)를 n_data 정답(gold_rows, gold_participation)과 대조한 글."""
-    from .run import row_types   # 유형은 원천 칸만 보고 붙인다
+    from .run import row_types  # 유형은 원천 칸만 보고 붙인다
     results = [result for result in read_jsonl(rows_path) if "error" not in result]
     gold_rows = {row["row_id"]: row for row in read_jsonl(subdir("gold") / "gold_rows.jsonl")}
     profiles = {}

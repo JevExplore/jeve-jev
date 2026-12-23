@@ -24,8 +24,8 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-from .data import OUTPUT_DIR, find_profile, load_env, lookup_key, parse_period, person_ids, subdir
 from . import prompts
+from .data import OUTPUT_DIR, find_profile, load_env, lookup_key, parse_period, person_ids, subdir
 from .jev_client import jev_client_from_env
 from .project_row import BRANCHES, as_of_date, load_resources, normalize_project_row
 
@@ -350,7 +350,8 @@ def main(arguments=None):
         fixed = load_resources()
         for kind, values in snapshot.items():
             target = fixed["client_project" if kind == "client" else kind]["dictionary"]
-            target.clear(); target.update(values)
+            target.clear()
+            target.update(values)
         started = time.perf_counter()
         results["initial"] = run_static(late, fixed, ask_jev, as_of, parsed.workers)
         print("운영 initial {:.0f}초".format(time.perf_counter() - started), flush=True)

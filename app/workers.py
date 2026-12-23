@@ -9,14 +9,6 @@ from contextlib import closing
 from threading import Event, Thread
 from uuid import uuid4
 
-from jev_loop import prompts
-from jev_loop.data import load_env
-from jev_loop.growth import jev_entries
-from jev_loop.jev_client import jev_client_from_env
-from jev_loop.participation import is_approved
-from jev_loop.project_row import as_of_date, normalize_project_row
-from jev_loop.run import quiet_dry_run
-
 from app.db import Database, decode, dsn_from_env, encode, register_alias, with_rules
 from app.rds_resources import load_resources_from_rds
 from app.services.master_refresh import enqueue_master_refresh_jobs, process_next_master_refresh
@@ -24,6 +16,13 @@ from app.services.profile_summary import process_next_profile_summary, summary_e
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import final_sync_enabled, sync_work_career
 from app.services.refresh import process_next_refresh_job
+from jev_loop import prompts
+from jev_loop.data import load_env
+from jev_loop.growth import jev_entries
+from jev_loop.jev_client import jev_client_from_env
+from jev_loop.participation import is_approved
+from jev_loop.project_row import as_of_date, normalize_project_row
+from jev_loop.run import quiet_dry_run
 
 LOGGER = logging.getLogger(__name__)
 

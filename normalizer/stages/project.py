@@ -8,8 +8,8 @@
 from typing import List, Optional
 
 from ..constants import AUTO_THRESHOLD, NONE_LABEL, UNSURE_LABEL, Field, Method, Stage
-from ..master import Master
 from ..decision import apply_answer, needs_recheck
+from ..master import Master
 from .preprocess import RowPieces
 
 _RULE = (

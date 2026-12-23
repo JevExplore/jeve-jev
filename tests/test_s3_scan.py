@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from tests.test_fastapi_flow import (
     FIRST_ROW,
-    PERSON_ID,
     PG_READY,
     PROFILE_PATH,
     SECOND_ROW,

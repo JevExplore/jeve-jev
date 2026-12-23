@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 from normalizer.constants import NONE_LABEL, Field
 from normalizer.master import Master
-from normalizer.paths import DATA_DIR, MASTER_DIR, RAW_DIR
+from normalizer.models.jev import TokenLimitError
+from normalizer.paths import MASTER_DIR, RAW_DIR
 from normalizer.pipeline import normalize_all
 from normalizer.review import build_review
-from normalizer.models.jev import TokenLimitError
 from normalizer.stages.judge import QuestionBuilder, _batches, judge_surfaces
 
 # 가짜 모델의 답: 기술 표기는 모두 S0002, 역할 표기는 모두 '해당 없음', 고객사 표기는 보기의 첫 고객사.

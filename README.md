@@ -226,10 +226,12 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 다른 터미널에서 같은 환경변수로 `python -m app.workers`를 띄웁니다. `demo` 모드는 Jev 대신 판단 불가를 돌려주므로 사전, DB, 검토 흐름만 확인할 수 있습니다. 실제 판정은 `JEVE_API_MODE=live`와 Jev 키가 필요합니다. 로컬 DB 기본값은 `127.0.0.1:5432`이니 다른 DB를 쓰려면 `JEVE_DATABASE_URL`을 꼭 지정합니다.
 
 ```bash
+python -m pip install -r requirements-dev.txt
+ruff check .
 python -m unittest discover -s tests   # Jev 호출 없음
 ```
 
-PR마다 CI가 빈 PostgreSQL 18에 테스트 스키마를 올리고 전체 테스트를 돌립니다. 배포는 EKS에 올린 뒤 롤아웃이 실패하면 이전 버전으로 되돌립니다. 프로젝트 기간에는 `main`에 머지될 때마다 돌았고, 지금은 수동 실행만 남겨 뒀습니다.
+PR마다, 그리고 `main`에 머지된 뒤에 CI가 ruff로 검사하고, 빈 PostgreSQL 18에 테스트 스키마를 올려 전체 테스트를 돌립니다. 배포는 EKS에 올린 뒤 롤아웃이 실패하면 이전 버전으로 되돌립니다. 프로젝트 기간에는 `main`에 머지될 때마다 돌았고, 지금은 수동 실행만 남겨 뒀습니다.
 
 <div align="center">
 

@@ -11,14 +11,13 @@
 import logging
 import time
 
-from jev_loop.growth import jev_entries
-from jev_loop.participation import is_approved
-from jev_loop.project_row import normalize_project_row
-
 from app.db import decode, encode, register_alias, with_rules
 from app.rds_resources import load_resources_from_rds
 from app.services.publication import rebuild_participations
 from app.services.rds_sync import sync_work_career
+from jev_loop.growth import jev_entries
+from jev_loop.participation import is_approved
+from jev_loop.project_row import normalize_project_row
 
 LOGGER = logging.getLogger(__name__)
 

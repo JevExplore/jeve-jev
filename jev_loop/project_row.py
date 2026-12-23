@@ -11,11 +11,19 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import PROMPT_VERSION, prompts
+from . import prompts
 from .client_project import load_client_project_masters, normalize_client_project
-from .data import FIELDS, clean_text, dictionary_path, load_catalog, load_dictionary, load_dictionary_excluded, \
-    parse_duration, parse_period, \
-    to_date
+from .data import (
+    FIELDS,
+    clean_text,
+    dictionary_path,
+    load_catalog,
+    load_dictionary,
+    load_dictionary_excluded,
+    parse_duration,
+    parse_period,
+    to_date,
+)
 from .field_pipeline import DEFAULT_MAXIMUM_ROUNDS, DEFAULT_THRESHOLD, normalize_field
 
 CLIENT_PROJECT = "client_project"

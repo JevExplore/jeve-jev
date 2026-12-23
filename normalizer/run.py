@@ -21,7 +21,6 @@ from .paths import DICT_DIR, MASTER_DIR, OUTPUT_DIR, RAW_DIR, TRACE_DIR
 from .pipeline import normalize_all
 from .review import build_review
 
-
 # person_id는 파일 이름이 된다. 경로 문자('/', '..')가 섞이면 출력 폴더 밖에 쓸 수 있어 이 모양만 받는다.
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -132,7 +131,7 @@ def main() -> None:
         else:
             _run(args.judge)
     except JudgeError as error:
-        raise SystemExit("실패: {}".format(error))
+        raise SystemExit("실패: {}".format(error)) from error
 
 
 if __name__ == "__main__":

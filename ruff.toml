@@ -1,0 +1,14 @@
+# 버그로 이어지기 쉬운 것만 본다 (안 쓰는 import·변수, 정의 안 된 이름, 반복문 변수, 예외 원인 누락, import 순서).
+# 코드 모양을 바꾸는 규칙과 ruff format은 켜지 않는다. 지금 코드 전체가 바뀌어서 변경 이력을 보기 어려워진다
+target-version = "py312"
+line-length = 140  # import를 접는 기준. 긴 줄 자체는 검사하지 않는다
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B", "I"]
+ignore = [
+    "B905",  # zip(strict=). 길이가 다를 수 있는 곳과 같은 곳이 섞여 있어 한꺼번에 못 정한다
+    "E731",  # 짧은 lambda에 이름을 붙이는 것
+]
+
+[lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Query", "fastapi.Header", "fastapi.Depends"]  # 기본값 자리에 쓰는 게 FastAPI 방식
