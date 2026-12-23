@@ -231,7 +231,7 @@ ruff check .
 python -m unittest discover -s tests   # Jev 호출 없음
 ```
 
-PR마다 CI가 ruff로 검사하고, 빈 PostgreSQL 18에 테스트 스키마를 올려 전체 테스트를 돌립니다. 배포는 EKS에 올린 뒤 롤아웃이 실패하면 이전 버전으로 되돌립니다. 프로젝트 기간에는 `main`에 머지될 때마다 돌았고, 지금은 수동 실행만 남겨 뒀습니다.
+PR마다, 그리고 `main`에 머지된 뒤에 CI가 ruff로 검사하고, 빈 PostgreSQL 18에 테스트 스키마를 올려 전체 테스트를 돌립니다. 배포는 EKS에 올린 뒤 롤아웃이 실패하면 이전 버전으로 되돌립니다. 프로젝트 기간에는 `main`에 머지될 때마다 돌았고, 지금은 수동 실행만 남겨 뒀습니다.
 
 <div align="center">
 
