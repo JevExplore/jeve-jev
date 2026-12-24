@@ -286,7 +286,7 @@ class FastApiFlow(unittest.TestCase):
             "career_started_on": datetime.date(2018, 7, 1), "joined_company_on": None,
         })
         self.assertEqual(model_input, {
-            "participations": [], "skills": [],
+            "project_count": 0, "participations": [], "skills": [],
             "certifications": [{"name": "원천 자격명", "year": None}],
             "awards": [{"title": "올해의 PL", "year": 2023}],
         })
