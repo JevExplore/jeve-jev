@@ -1,9 +1,11 @@
-"""인물 상세용 비정규화 프로필(자격증·전문활동·포상) 동기화 및 비동기 AI 3줄 요약 워커.
+"""인물 상세용 비정규화 프로필(자격증·전문활동·포상) 동기화 및 비동기 3줄 요약 워커.
 
 - 정규화 확정(final.*) 트랜잭션 안에서 외부 LLM을 동기로 부르지 않고,
   final.person_profile의 summary_status를 'pending'으로 표시해 워커가 비동기로 처리한다.
 - 입력 해시(source_hash = 프롬프트 버전 + 모델 + 확정 이력/기술 + 자격/전문활동/포상)가 같으면
   LLM을 다시 부르지 않고 건너뛴다.
+- OPENAI_API_KEY가 없으면 같은 틀의 규칙 요약(app/services/rule_summary.py)을 만든다. 이미 있는 AI 요약은 덮어쓰지 않는다.
+  나중에 키를 넣고 AI 요약으로 바꾸려면 POST /normalization/profile-summaries/backfill?force=true.
 - 외부 모델에는 참여 이력의 역할, 도메인, 기간과 기술, 대표 자격증 및 포상의 이름과 연도만 전달한다.
 """
 
@@ -20,6 +22,7 @@ from datetime import date
 
 from app.db import decode
 from app.services.rds_sync import final_sync_enabled, parse_rds_date
+from app.services.rule_summary import RULE_MODEL, RULE_VERSION, rule_summary
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,8 +51,11 @@ SYSTEM_PROMPT = """\
 
 
 def summary_enabled() -> bool:
-    flag = os.getenv("JEVE_PROFILE_SUMMARY_ENABLED", "true").strip().lower()
-    return flag in ("1", "true", "yes", "on") and bool(os.getenv("OPENAI_API_KEY", "").strip())
+    return os.getenv("JEVE_PROFILE_SUMMARY_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+def llm_available() -> bool:
+    return bool(os.getenv("OPENAI_API_KEY", "").strip())
 
 
 def summary_model() -> str:
@@ -376,7 +382,7 @@ def _claim_next_summary(db) -> dict | None:
                       summary_attempt_count    = fp.summary_attempt_count + 1
                  FROM picked
                 WHERE fp.person_id = picked.person_id
-               RETURNING fp.person_id, fp.summary, fp.summary_source_hash,
+               RETURNING fp.person_id, fp.summary, fp.summary_model, fp.summary_prompt_version, fp.summary_source_hash,
                          fp.summary_attempt_count, fp.summary_lease_expires_at""",
             (MAX_SUMMARY_ATTEMPTS, SUMMARY_RETRY_INTERVAL, SUMMARY_LEASE_INTERVAL),
         ).fetchone()
@@ -384,9 +390,10 @@ def _claim_next_summary(db) -> dict | None:
 
 
 def process_next_profile_summary(db, *, call_llm=None) -> bool:
-    """대기 요약 1건을 처리한다. 만료되거나 무효화된 리스의 결과는 버린다."""
-    if not final_sync_enabled() or (call_llm is None and not summary_enabled()):
+    """대기 요약 1건을 처리한다. 만료되거나 무효화된 리스의 결과는 버린다. 키가 없으면 규칙으로 요약한다."""
+    if not final_sync_enabled() or not summary_enabled():
         return False
+    by_rule = call_llm is None and not llm_available()
 
     claimed = _claim_next_summary(db)
     if claimed is None:
@@ -394,16 +401,23 @@ def process_next_profile_summary(db, *, call_llm=None) -> bool:
 
     person_id = claimed["person_id"]
     lease = (person_id, claimed["summary_lease_expires_at"])
-    model = summary_model()
+    model, version = (RULE_MODEL, RULE_VERSION) if by_rule else (summary_model(), SUMMARY_PROMPT_VERSION)
     try:
         with db.transaction(write=False, snapshot=True) as conn:
             summary_input = build_summary_input(conn, person_id)
-        source_hash = compute_source_hash(summary_input, model=model)
+        source_hash = compute_source_hash(summary_input, model=model, prompt_version=version)
         reused = bool(claimed["summary"] and claimed["summary_source_hash"] == source_hash)
         has_evidence = any(summary_input.values())
+        if by_rule and has_evidence and claimed["summary"] and claimed["summary_model"] != RULE_MODEL:
+            # 다시 만들 수 없는 AI 요약은 이력이 바뀌었어도 그대로 둔다. 어떤 입력으로 만들었는지도 안 바꾼다
+            reused, source_hash = True, claimed["summary_source_hash"]
+            model, version = claimed["summary_model"], claimed["summary_prompt_version"]
         summary = claimed["summary"] if reused else None
         if has_evidence and not reused:
-            summary = call_openai_summary(summary_input, model=model) if call_llm is None else call_llm(summary_input)
+            if by_rule:
+                summary = rule_summary(summary_input)
+            else:
+                summary = call_openai_summary(summary_input, model=model) if call_llm is None else call_llm(summary_input)
 
         with db.transaction() as conn:
             completion = conn.execute(
@@ -421,10 +435,10 @@ def process_next_profile_summary(db, *, call_llm=None) -> bool:
                           updated_at               = now()
                     WHERE person_id = %s AND summary_status = 'processing'
                       AND summary_lease_expires_at = %s AND summary_lease_expires_at > clock_timestamp()""",
-                (summary, source_hash, model, SUMMARY_PROMPT_VERSION, reused, summary is not None, *lease),
+                (summary, source_hash, model, version, reused, summary is not None, *lease),
             )
             if completion.rowcount and has_evidence and not reused:
-                LOGGER.info("인물 AI 3줄 요약 생성 완료: person_id=%s model=%s", person_id, model)
+                LOGGER.info("인물 3줄 요약 생성 완료: person_id=%s model=%s", person_id, model)
     except Exception as exc:
         next_status = "failed" if claimed["summary_attempt_count"] >= MAX_SUMMARY_ATTEMPTS else "pending"
         error = str(exc) if type(exc) is RuntimeError else type(exc).__name__
@@ -440,5 +454,5 @@ def process_next_profile_summary(db, *, call_llm=None) -> bool:
                 (next_status, error[:500], *lease),
             )
             if failure.rowcount:
-                LOGGER.warning("인물 AI 3줄 요약 실패: person_id=%s status=%s err=%s", person_id, next_status, error)
+                LOGGER.warning("인물 3줄 요약 실패: person_id=%s status=%s err=%s", person_id, next_status, error)
     return True

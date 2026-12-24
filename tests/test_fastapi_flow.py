@@ -376,6 +376,73 @@ class FastApiFlow(unittest.TestCase):
         self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
         self.assertEqual(model.call_count, 2)
 
+    def test_summary_input_marks_work_in_the_last_three_years(self):
+        """기준일 2026-12-01. 3년 안에 끝난 것과 진행 중인 것만 최근이고, 아직 시작 안 했거나 날짜를 모르면 아니다."""
+        ingest_profile(self.db, profile())
+        works = [("P1", "2023-01-01", "2023-12-01", "recorded", False), ("P2", "2023-01-01", "2023-12-02", "recorded", True),
+                 ("P3", "2026-06-01", "2027-06-30", "planned", True), ("P9", "2027-01-01", "2027-06-30", "planned", False),
+                 ("P1", None, None, "recorded", False)]
+        with self.db.transaction() as conn:
+            conn.execute("SELECT set_config('jeve.as_of', '20261201', true)")
+            for i, (project, start, end, kind, _) in enumerate(works):
+                conn.execute(
+                    """INSERT INTO final.participation (participation_id, person_id, project_id, client_id, domain_id, period_start,
+                                                         period_end, duration_months, period_end_type, publish_revision)
+                       VALUES (%s, %s, %s, 'C1', 'D1', %s, %s, 5, %s, 1)""",
+                    (f"T{i}", PERSON_ID, project, start, end, kind),
+                )
+            summary_input = build_summary_input(conn, PERSON_ID)
+            found = conn.execute("SELECT participation_id FROM final.participation WHERE person_id = %s "
+                                 "ORDER BY period_end DESC NULLS LAST, period_start DESC NULLS LAST, participation_id", (PERSON_ID,)).fetchall()
+        recent = {row["participation_id"]: work["recent"] for row, work in zip(found, summary_input["participations"])}
+        self.assertEqual(recent, {f"T{i}": expected for i, (*_, expected) in enumerate(works)})
+        self.assertEqual(summary_input["project_count"], 4)  # 같은 프로젝트를 두 번 참여해도 하나
+
+    def _summary(self):
+        with self.db.transaction(write=False) as conn:
+            return conn.execute(
+                """SELECT summary, summary_model, summary_prompt_version, summary_status, summary_source_hash
+                     FROM final.person_profile WHERE person_id = %s""",
+                (PERSON_ID,),
+            ).fetchone()
+
+    def test_rule_summary_without_api_key(self):
+        """키가 없으면 규칙으로 요약하고, 키가 생긴 뒤 다시 요약하면 AI 요약으로 바뀐다."""
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            self.assertTrue(process_next_profile_summary(self.db))
+            saved = self._summary()
+            self.assertEqual((saved["summary"], saved["summary_model"], saved["summary_prompt_version"], saved["summary_status"]),
+                             ("대표 포상은 올해의 PL(2023년)입니다.", "rule", "rule-v1", "done"))
+            ingest_profile(self.db, dict(profile(), awards="- 2024년 우수 프로젝트상 (2024-12-01 / 사내)"))
+            self.assertTrue(process_next_profile_summary(self.db))
+            self.assertEqual(self._summary()["summary"], "대표 포상은 우수 프로젝트상(2024년)입니다.")
+        with self.db.transaction() as conn:
+            sync_person_profile_from_db(conn, PERSON_ID, mark_summary_pending=True)
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")))
+        self.assertEqual(self._summary()["summary"], "첫 줄\n둘째 줄\n셋째 줄")
+
+    def test_rule_summary_keeps_existing_ai_summary(self):
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")))
+        before = self._summary()
+        ingest_profile(self.db, dict(profile(), awards="- 2024년 우수 프로젝트상 (2024-12-01 / 사내)"))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            self.assertTrue(process_next_profile_summary(self.db))
+        self.assertEqual(self._summary(), before)
+        # 입력 해시를 안 바꿔서, 키가 있을 때 다시 대기열에 넣으면 새 이력으로 다시 만든다
+        with self.db.transaction() as conn:
+            sync_person_profile_from_db(conn, PERSON_ID, mark_summary_pending=True)
+        model = Mock(return_value="새 첫 줄\n둘째 줄\n셋째 줄")
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
+        self.assertEqual(model.call_count, 1)
+
+    def test_summary_can_be_turned_off(self):
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "JEVE_PROFILE_SUMMARY_ENABLED": "false"}):
+            self.assertFalse(process_next_profile_summary(self.db))
+        self.assertEqual(self._summary()["summary_status"], "pending")
+
     def test_last_expired_summary_lease_is_marked_failed(self):
         ingest_profile(self.db, dict(profile(), awards="포상"))
         with self.db.transaction() as conn:
