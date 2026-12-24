@@ -236,11 +236,11 @@ def touch_heartbeat(path=None):
         LOGGER.warning("워커 heartbeat 파일 갱신 실패", exc_info=False)
 
 
-def run_profile_summaries(db, stopping):
+def run_profile_summaries(db, stopping, use_llm=True):
     """모델 호출이 정규화·갱신 작업과 heartbeat를 지연시키지 않도록 별도로 처리한다."""
     while not stopping.is_set():
         try:
-            if process_next_profile_summary(db):
+            if process_next_profile_summary(db, use_llm=use_llm):
                 continue
         except Exception:
             LOGGER.exception("인물 요약 대기열 처리 실패")
@@ -267,8 +267,9 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
         )
     summary_stopping = Event()
     summary_worker = None
-    if not dry_run and not once and final_sync_enabled() and summary_enabled():
-        summary_worker = Thread(target=run_profile_summaries, args=(db, summary_stopping))
+    # dry-run은 외부 모델을 안 불러서 규칙 요약만 만든다
+    if not once and final_sync_enabled() and summary_enabled():
+        summary_worker = Thread(target=run_profile_summaries, args=(db, summary_stopping, not dry_run))
         summary_worker.start()
     try:
         while True:
@@ -303,7 +304,7 @@ def run_normalizer(db, *, dry_run, once, strict_period=False):
             if process_next(db, resources.get(), ask_jev, as_of, strict_period=strict_period):
                 continue
             if once:
-                if not dry_run and process_next_profile_summary(db):
+                if process_next_profile_summary(db, use_llm=not dry_run):
                     continue
                 return
             time.sleep(1)

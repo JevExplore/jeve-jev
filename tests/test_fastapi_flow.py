@@ -27,7 +27,16 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
         sync_person_profile_from_db,
     )
     from app.services.publication import rebuild_participations
-    from app.workers import WorkerResources, api_mode, claim_job, database_from_env, finish_job, master_check_interval, process_next
+    from app.workers import (
+        WorkerResources,
+        api_mode,
+        claim_job,
+        database_from_env,
+        finish_job,
+        master_check_interval,
+        process_next,
+        run_normalizer,
+    )
 else:
     TestClient = None
 
@@ -438,6 +447,21 @@ class FastApiFlow(unittest.TestCase):
         model = Mock(return_value="새 첫 줄\n둘째 줄\n셋째 줄")
         self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
         self.assertEqual(model.call_count, 1)
+
+    def test_api_key_decides_who_writes_the_summary(self):
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
+                patch("app.services.profile_summary.call_openai_summary", return_value="첫 줄\n둘째 줄\n셋째 줄") as openai:
+            self.assertTrue(process_next_profile_summary(self.db))
+            self.assertEqual((openai.call_count, self._summary()["summary"]), (1, "첫 줄\n둘째 줄\n셋째 줄"))
+
+    def test_worker_summarizes_without_calling_models_in_dry_run(self):
+        """demo 모드로 한 번 돌려도 규칙 요약은 만들고, 키가 있어도 외부 모델은 안 부른다."""
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), patch("app.services.profile_summary.call_openai_summary") as openai:
+            run_normalizer(self.db, dry_run=True, once=True)
+        openai.assert_not_called()
+        self.assertEqual((self._summary()["summary_model"], self._summary()["summary_status"]), ("rule", "done"))
 
     def test_summary_can_be_turned_off(self):
         ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
