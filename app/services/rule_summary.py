@@ -13,29 +13,29 @@ RULE_VERSION = "rule-v1"
 SKILLS = 3  # 보여 줄 기술 수
 
 
-def rule_summary(summary_input):
-    """세 줄까지. 쓸 근거가 하나도 없으면 None."""
+def rule_summary(summary_input, as_of):
+    """세 줄까지. 쓸 근거가 하나도 없으면 None. as_of는 최근 3년과 진행 중을 가른 기준일."""
     works = summary_input["participations"]
     lines = [who(works, summary_input["project_count"]), skilled(summary_input["skills"]),
-             lately([w for w in works if w["recent"]]), listed(summary_input)]
+             lately([w for w in works if w["recent"]], as_of), listed(summary_input)]
     return "\n".join([line for line in lines if line][:3]) or None
 
 
 def who(works, projects):
     in_house = [w for w in works if not w["pre_hire"]]
-    place, role = main(in_house or works)
-    if not works or not (place or role):
+    if not (mostly := main(in_house or works)):
         return None
-    did = " ".join(filter(None, [place and f"{place} 분야에서", role and f"{role} 역할을", "주로 맡았습니다." if role else "주로 일했습니다."]))
-    return f"사내 프로젝트 {projects}개에 참여했고, {did}" if in_house and projects else f"입사 전에 {did}" if not in_house else did
+    if not in_house:
+        return f"입사 전 이력을 보면 {mostly}입니다."
+    return f"사내 프로젝트 {projects}개에 참여했고, {mostly}입니다." if projects else f"{mostly}입니다."
 
 
-def lately(works):
-    place, role = main(works)
-    if not (place or role):
+def lately(works, as_of):
+    """요약은 이력이 바뀔 때만 다시 만들어서, 언제 기준인지 적어 둔다."""
+    if not (mostly := main(works)):
         return None
-    did = " ".join(filter(None, [place and f"{place} 분야에서", role and f"{role} 역할로"]))
-    return f"최근 3년에는 {did} {len(works)}건에 참여했{'고, 지금도 진행 중인 일이 있습니다' if any(w['ongoing'] for w in works) else '습니다'}."
+    ongoing = sum(w["ongoing"] for w in works)
+    return f"최근 3년({as_of:%Y-%m} 기준)에는 {len(works)}건에 참여했고{f' {ongoing}건은 진행 중이며' if ongoing else ''}, {mostly}입니다."
 
 
 def skilled(skills):
@@ -52,11 +52,13 @@ def listed(summary_input):
 
 
 def main(works):
-    """(주 도메인, 주 역할). 참여 건수가 가장 많은 것이고, 비슷하게(절반 넘게) 많은 것이 있으면 하나 더 적는다."""
-    return (most(w["domain"] for w in works), most(role for w in works for role in w["roles"]))
+    """"주 분야는 통신, 주 역할은 PM·PL". 참여 건수가 가장 많은 것이고, 비슷하게(절반 넘게) 많은 것이 있으면 하나 더 적는다.
+    분야와 역할은 따로 센 것이라 "통신 분야에서 PM"처럼 붙여 쓰지 않는다. 그 분야에서 그 역할을 안 했을 수 있다."""
+    place, role = most(w["domain"] for w in works), most(role for w in works for role in w["roles"])
+    return ", ".join(filter(None, [place and f"주 분야는 {place}", role and f"주 역할은 {role}"]))
 
 
 def most(values):
     counts = Counter(v for v in values if v)  # 건수가 같으면 최근 것이 먼저 (입력이 최근 순서다)
     top = counts.most_common(2)
-    return ", ".join(value for value, n in top if n * 2 > top[0][1]) if top else None
+    return "·".join(value for value, n in top if n * 2 > top[0][1]) if top else None

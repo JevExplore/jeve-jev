@@ -381,7 +381,7 @@ class FastApiFlow(unittest.TestCase):
         ingest_profile(self.db, profile())
         works = [("P1", "2023-01-01", "2023-12-01", "recorded", False), ("P2", "2023-01-01", "2023-12-02", "recorded", True),
                  ("P3", "2026-06-01", "2027-06-30", "planned", True), ("P9", "2027-01-01", "2027-06-30", "planned", False),
-                 ("P1", None, None, "recorded", False)]
+                 ("P1", None, None, "recorded", False), ("P9", "2026-01-01", "2026-06-30", "planned", True)]
         with self.db.transaction() as conn:
             conn.execute("SELECT set_config('jeve.as_of', '20261201', true)")
             for i, (project, start, end, kind, _) in enumerate(works):
@@ -392,11 +392,13 @@ class FastApiFlow(unittest.TestCase):
                     (f"T{i}", PERSON_ID, project, start, end, kind),
                 )
             summary_input = build_summary_input(conn, PERSON_ID)
-            found = conn.execute("SELECT participation_id FROM final.participation WHERE person_id = %s "
+            found = conn.execute("SELECT participation_id FROM final.participation WHERE person_id = %s AND participation_id <> 'T3' "
                                  "ORDER BY period_end DESC NULLS LAST, period_start DESC NULLS LAST, participation_id", (PERSON_ID,)).fetchall()
         recent = {row["participation_id"]: work["recent"] for row, work in zip(found, summary_input["participations"])}
-        self.assertEqual(recent, {f"T{i}": expected for i, (*_, expected) in enumerate(works)})
-        self.assertEqual(summary_input["project_count"], 4)  # 같은 프로젝트를 두 번 참여해도 하나
+        ongoing = [row["participation_id"] for row, work in zip(found, summary_input["participations"]) if work["ongoing"]]
+        self.assertEqual(recent, {f"T{i}": expected for i, (*_, expected) in enumerate(works) if i != 3})
+        self.assertEqual(ongoing, ["T2"])  # 예정 종료일이 지난 T5는 끝난 일이다
+        self.assertEqual(summary_input["project_count"], 4)  # 같은 프로젝트를 두 번 참여해도 하나, 시작 안 한 것은 뺌
 
     def _summary(self):
         with self.db.transaction(write=False) as conn:
