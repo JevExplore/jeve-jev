@@ -27,7 +27,16 @@ if find_spec("fastapi") and find_spec("botocore") and find_spec("psycopg") and (
         sync_person_profile_from_db,
     )
     from app.services.publication import rebuild_participations
-    from app.workers import WorkerResources, api_mode, claim_job, database_from_env, finish_job, master_check_interval, process_next
+    from app.workers import (
+        WorkerResources,
+        api_mode,
+        claim_job,
+        database_from_env,
+        finish_job,
+        master_check_interval,
+        process_next,
+        run_normalizer,
+    )
 else:
     TestClient = None
 
@@ -286,7 +295,7 @@ class FastApiFlow(unittest.TestCase):
             "career_started_on": datetime.date(2018, 7, 1), "joined_company_on": None,
         })
         self.assertEqual(model_input, {
-            "participations": [], "skills": [],
+            "project_count": 0, "participations": [], "skills": [],
             "certifications": [{"name": "원천 자격명", "year": None}],
             "awards": [{"title": "올해의 PL", "year": 2023}],
         })
@@ -375,6 +384,90 @@ class FastApiFlow(unittest.TestCase):
             sync_person_profile_from_db(conn, PERSON_ID, force_resummarize=True)
         self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
         self.assertEqual(model.call_count, 2)
+
+    def test_summary_input_marks_work_in_the_last_three_years(self):
+        """기준일 2026-12-01. 3년 안에 끝난 것과 진행 중인 것만 최근이고, 아직 시작 안 했거나 날짜를 모르면 아니다."""
+        ingest_profile(self.db, profile())
+        works = [("P1", "2023-01-01", "2023-12-01", "recorded", False), ("P2", "2023-01-01", "2023-12-02", "recorded", True),
+                 ("P3", "2026-06-01", "2027-06-30", "planned", True), ("P9", "2027-01-01", "2027-06-30", "planned", False),
+                 ("P1", None, None, "recorded", False), ("P9", "2026-01-01", "2026-06-30", "planned", True)]
+        with self.db.transaction() as conn:
+            conn.execute("SELECT set_config('jeve.as_of', '20261201', true)")
+            for i, (project, start, end, kind, _) in enumerate(works):
+                conn.execute(
+                    """INSERT INTO final.participation (participation_id, person_id, project_id, client_id, domain_id, period_start,
+                                                         period_end, duration_months, period_end_type, publish_revision)
+                       VALUES (%s, %s, %s, 'C1', 'D1', %s, %s, 5, %s, 1)""",
+                    (f"T{i}", PERSON_ID, project, start, end, kind),
+                )
+            summary_input = build_summary_input(conn, PERSON_ID)
+            found = conn.execute("SELECT participation_id FROM final.participation WHERE person_id = %s AND participation_id <> 'T3' "
+                                 "ORDER BY period_end DESC NULLS LAST, period_start DESC NULLS LAST, participation_id", (PERSON_ID,)).fetchall()
+        recent = {row["participation_id"]: work["recent"] for row, work in zip(found, summary_input["participations"])}
+        ongoing = [row["participation_id"] for row, work in zip(found, summary_input["participations"]) if work["ongoing"]]
+        self.assertEqual(recent, {f"T{i}": expected for i, (*_, expected) in enumerate(works) if i != 3})
+        self.assertEqual(ongoing, ["T2"])  # 예정 종료일이 지난 T5는 끝난 일이다
+        self.assertEqual(summary_input["project_count"], 4)  # 같은 프로젝트를 두 번 참여해도 하나, 시작 안 한 것은 뺌
+
+    def _summary(self):
+        with self.db.transaction(write=False) as conn:
+            return conn.execute(
+                """SELECT summary, summary_model, summary_prompt_version, summary_status, summary_source_hash
+                     FROM final.person_profile WHERE person_id = %s""",
+                (PERSON_ID,),
+            ).fetchone()
+
+    def test_rule_summary_without_api_key(self):
+        """키가 없으면 규칙으로 요약하고, 키가 생긴 뒤 다시 요약하면 AI 요약으로 바뀐다."""
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            self.assertTrue(process_next_profile_summary(self.db))
+            saved = self._summary()
+            self.assertEqual((saved["summary"], saved["summary_model"], saved["summary_prompt_version"], saved["summary_status"]),
+                             ("대표 포상은 올해의 PL(2023년)입니다.", "rule", "rule-v1", "done"))
+            ingest_profile(self.db, dict(profile(), awards="- 2024년 우수 프로젝트상 (2024-12-01 / 사내)"))
+            self.assertTrue(process_next_profile_summary(self.db))
+            self.assertEqual(self._summary()["summary"], "대표 포상은 우수 프로젝트상(2024년)입니다.")
+        with self.db.transaction() as conn:
+            sync_person_profile_from_db(conn, PERSON_ID, mark_summary_pending=True)
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")))
+        self.assertEqual(self._summary()["summary"], "첫 줄\n둘째 줄\n셋째 줄")
+
+    def test_rule_summary_keeps_existing_ai_summary(self):
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=Mock(return_value="첫 줄\n둘째 줄\n셋째 줄")))
+        before = self._summary()
+        ingest_profile(self.db, dict(profile(), awards="- 2024년 우수 프로젝트상 (2024-12-01 / 사내)"))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            self.assertTrue(process_next_profile_summary(self.db))
+        self.assertEqual(self._summary(), before)
+        # 입력 해시를 안 바꿔서, 키가 있을 때 다시 대기열에 넣으면 새 이력으로 다시 만든다
+        with self.db.transaction() as conn:
+            sync_person_profile_from_db(conn, PERSON_ID, mark_summary_pending=True)
+        model = Mock(return_value="새 첫 줄\n둘째 줄\n셋째 줄")
+        self.assertTrue(process_next_profile_summary(self.db, call_llm=model))
+        self.assertEqual(model.call_count, 1)
+
+    def test_api_key_decides_who_writes_the_summary(self):
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
+                patch("app.services.profile_summary.call_openai_summary", return_value="첫 줄\n둘째 줄\n셋째 줄") as openai:
+            self.assertTrue(process_next_profile_summary(self.db))
+            self.assertEqual((openai.call_count, self._summary()["summary"]), (1, "첫 줄\n둘째 줄\n셋째 줄"))
+
+    def test_worker_summarizes_without_calling_models_in_dry_run(self):
+        """demo 모드로 한 번 돌려도 규칙 요약은 만들고, 키가 있어도 외부 모델은 안 부른다."""
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), patch("app.services.profile_summary.call_openai_summary") as openai:
+            run_normalizer(self.db, dry_run=True, once=True)
+        openai.assert_not_called()
+        self.assertEqual((self._summary()["summary_model"], self._summary()["summary_status"]), ("rule", "done"))
+
+    def test_summary_can_be_turned_off(self):
+        ingest_profile(self.db, dict(profile(), awards=SUMMARY_AWARD))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "JEVE_PROFILE_SUMMARY_ENABLED": "false"}):
+            self.assertFalse(process_next_profile_summary(self.db))
+        self.assertEqual(self._summary()["summary_status"], "pending")
 
     def test_last_expired_summary_lease_is_marked_failed(self):
         ingest_profile(self.db, dict(profile(), awards="포상"))
